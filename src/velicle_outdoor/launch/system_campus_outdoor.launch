@@ -4,12 +4,12 @@
     Real-robot counterpart of vehicle_simulator/system_campus.launch.
 
     TF ownership in the default configuration:
-      static identity: map -> odom
+      calibrated static: map -> odom
       wheel/IMU EKF:   odom -> base_link
       static sensor:   base_link -> rslidar
       this package:    map -> sensor (campus-stack compatibility frame)
 
-    Do not enable publish_map_to_odom_identity when another localization node
+    Do not enable publish_map_to_odom_static when another localization node
     already owns map -> odom.
   -->
 
@@ -40,7 +40,18 @@
   <arg name="lidar_y" default="0.0"/>
   <arg name="lidar_z" default="0.93"/>
   <arg name="base_height_above_ground" default="0.30"/>
-  <arg name="publish_map_to_odom_identity" default="true"/>
+  <!-- Map alignment measured against the saved campus point cloud. These are
+       x y z qx qy qz qw for the static transform map -> odom. -->
+  <arg name="publish_map_to_odom_static" default="true"/>
+  <arg name="map_to_odom_x" default="0.022"/>
+  <arg name="map_to_odom_y" default="-0.030"/>
+  <arg name="map_to_odom_z" default="-0.926"/>
+  <arg name="map_to_odom_qx" default="0.0"/>
+  <arg name="map_to_odom_qy" default="0.0"/>
+  <arg name="map_to_odom_qz" default="0.918791"/>
+  <arg name="map_to_odom_qw" default="0.394744"/>
+  <!-- Legacy identity option retained only for the Warthog simulation. -->
+  <arg name="publish_map_to_odom_identity" default="false"/>
 
   <!-- IMU-assisted registration and terrain-relative vertical tracking. -->
   <arg name="use_imu_roll_pitch" default="true"/>
@@ -53,6 +64,14 @@
   <arg name="terrain_min_points" default="20"/>
   <arg name="terrain_z_smoothing" default="0.20"/>
   <arg name="terrain_max_z_step" default="0.20"/>
+  <!-- Outdoor-only LiDAR cleanup. The raw Helios cloud is deskewed using its
+       per-point timestamp before registration. /terrain_map then excludes a
+       2 m horizontal radius around the current LiDAR position. -->
+  <arg name="enable_lidar_deskew" default="true"/>
+  <arg name="lidar_point_time_field" default="timestamp"/>
+  <arg name="deskew_time_step" default="0.002"/>
+  <arg name="max_scan_duration" default="0.20"/>
+  <arg name="terrain_exclusion_radius" default="2.0"/>
 
   <!-- Warthog geometry and conservative first-test motion limits. -->
   <arg name="vehicle_length" default="1.52"/>
@@ -96,6 +115,15 @@
     <arg name="rviz" value="false"/>
   </include>
 
+  <node if="$(arg publish_map_to_odom_static)"
+        pkg="tf2_ros"
+        type="static_transform_publisher"
+        name="map_to_odom_static"
+        args="$(arg map_to_odom_x) $(arg map_to_odom_y) $(arg map_to_odom_z)
+              $(arg map_to_odom_qx) $(arg map_to_odom_qy)
+              $(arg map_to_odom_qz) $(arg map_to_odom_qw)
+              $(arg map_frame) $(arg odom_frame)"/>
+
   <node if="$(arg publish_map_to_odom_identity)"
         pkg="tf2_ros"
         type="static_transform_publisher"
@@ -112,6 +140,8 @@
     <param name="cloud_topic" value="$(arg cloud_topic)"/>
     <param name="state_topic" value="/state_estimation"/>
     <param name="registered_cloud_topic" value="/registered_scan"/>
+    <param name="terrain_input_topic"
+           value="/velicle_outdoor/terrain_map_raw"/>
     <param name="terrain_topic" value="/terrain_map"/>
     <param name="target_frame" value="$(arg map_frame)"/>
     <param name="base_frame" value="$(arg base_frame)"/>
@@ -128,6 +158,12 @@
     <param name="tf_timeout" value="0.10"/>
     <param name="publish_sensor_tf" value="true"/>
     <param name="publish_state_on_odom" value="true"/>
+    <param name="enable_deskew" value="$(arg enable_lidar_deskew)"/>
+    <param name="point_time_field" value="$(arg lidar_point_time_field)"/>
+    <param name="deskew_time_step" value="$(arg deskew_time_step)"/>
+    <param name="max_scan_duration" value="$(arg max_scan_duration)"/>
+    <param name="terrain_exclusion_radius"
+           value="$(arg terrain_exclusion_radius)"/>
     <param name="adjust_z_from_terrain"
            value="$(arg adjust_z_from_terrain)"/>
     <param name="base_height_above_ground"
@@ -150,9 +186,17 @@
         name="terrainAnalysis"
         output="screen"
         required="true">
+    <!-- Keep the original terrain_analysis package untouched. Its output is
+         remapped locally, then outdoorSensorInterface removes the 2 m blind
+         radius and republishes the final /terrain_map. -->
+    <remap from="/terrain_map"
+           to="/velicle_outdoor/terrain_map_raw"/>
     <param name="scanVoxelSize" value="0.05"/>
-    <param name="decayTime" value="2.0"/>
-    <param name="noDecayDis" value="4.0"/>
+    <!-- Keep only a few recent Helios sweeps. noDecayDis must be zero here;
+         otherwise old points close to the robot never expire and moving
+         people leave permanent trails in the local terrain map. -->
+    <param name="decayTime" value="0.3"/>
+    <param name="noDecayDis" value="0.0"/>
     <param name="clearingDis" value="8.0"/>
     <param name="useSorting" value="false"/>
     <param name="quantileZ" value="0.25"/>
@@ -171,8 +215,8 @@
     <param name="noDataBlockSkipNum" value="0"/>
     <param name="minBlockPointNum" value="10"/>
     <param name="vehicleHeight" value="1.5"/>
-    <param name="voxelPointUpdateThre" value="100"/>
-    <param name="voxelTimeUpdateThre" value="2.0"/>
+    <param name="voxelPointUpdateThre" value="10"/>
+    <param name="voxelTimeUpdateThre" value="0.1"/>
     <param name="minRelZ" value="-2.5"/>
     <param name="maxRelZ" value="1.0"/>
     <param name="disRatioZ" value="0.2"/>
@@ -347,7 +391,7 @@
         pkg="rviz"
         type="rviz"
         name="rvizCampusOutdoor"
-        args="-d $(find vehicle_simulator)/rviz/vehicle_simulator.rviz"
+        args="-d $(find velicle_outdoor)/rviz/vehicle_outdoor.rviz"
         output="screen"/>
 </launch>
 

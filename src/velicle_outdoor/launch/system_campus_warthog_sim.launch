@@ -106,6 +106,9 @@
     <arg name="lidar_y" value="0.0"/>
     <arg name="lidar_z" value="0.93"/>
     <arg name="base_height_above_ground" value="0.30"/>
+    <!-- Keep the simulator's original identity alignment; the measured
+         outdoor map -> odom transform is for the real robot only. -->
+    <arg name="publish_map_to_odom_static" value="false"/>
     <arg name="publish_map_to_odom_identity" value="true"/>
     <arg name="use_imu_roll_pitch" value="true"/>
     <arg name="max_speed" value="$(arg max_speed)"/>

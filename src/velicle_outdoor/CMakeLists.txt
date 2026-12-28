@@ -49,7 +49,7 @@ install(TARGETS outdoorSensorInterface cmdVelSafetyBridge
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
-install(DIRECTORY config launch log maps urdf world
+install(DIRECTORY config launch log maps rviz urdf world
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
 )
 

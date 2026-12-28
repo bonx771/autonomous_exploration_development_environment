@@ -25,3 +25,6 @@ src/vehicle_simulator/log/*
 !download_environments.sh
 
 !readme.txt
+
+# Locally generated 3D campus map (large binary; keep outside Git).
+src/velicle_outdoor/maps/pointcloud.ply
