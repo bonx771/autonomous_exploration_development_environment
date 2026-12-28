@@ -1,0 +1,77 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    LiDAR-only mapping: no GPS, RTK, wheel odometry, IMU, or Warthog base nodes.
+    A-LOAM estimates LiDAR motion and moving_dynamic_filter_node uses that pose
+    to separate persistent points from dynamic candidates.
+  -->
+  <arg name="run_lidar" default="true"/>
+  <arg name="run_aloam" default="true"/>
+  <arg name="rviz" default="true"/>
+  <arg name="raw_cloud_topic" default="/rslidar_points"/>
+  <arg name="aloam_odom_topic" default="/aft_mapped_to_init_high_frec"/>
+  <arg name="static_cloud_topic" default="/rslidar_points_static_aloam"/>
+  <arg name="dynamic_candidates_topic" default="/rslidar_points_dynamic_aloam"/>
+  <arg name="filtered_map_topic" default="/laser_cloud_map_filtered"/>
+  <arg name="mapping_skip_frame" default="1"/>
+
+  <!-- A-LOAM mapping field of view: 0 deg = front (+X), +90 deg = left (+Y). -->
+  <arg name="horizontal_angle_min_deg" default="-160.0"/>
+  <arg name="horizontal_angle_max_deg" default="160.0"/>
+  <param name="horizontal_angle_filter_enabled" type="bool" value="true"/>
+  <param name="horizontal_angle_min_deg"
+         type="double"
+         value="$(arg horizontal_angle_min_deg)"/>
+  <param name="horizontal_angle_max_deg"
+         type="double"
+         value="$(arg horizontal_angle_max_deg)"/>
+
+  <arg name="voxel_size_m" default="0.12"/>
+  <arg name="min_static_age_s" default="2.0"/>
+  <arg name="min_static_scans" default="5"/>
+  <arg name="max_observation_gap_s" default="0.5"/>
+  <arg name="neighbor_support_gap_s" default="1.0"/>
+  <arg name="max_odom_gap_s" default="0.15"/>
+  <arg name="deskew" default="true"/>
+  <arg name="max_scan_duration_s" default="0.2"/>
+  <arg name="evidence_timeout_s" default="5.0"/>
+
+  <!--
+    This include starts the raw LiDAR, A-LOAM, and the A-LOAM-pose dynamic
+    filter. Its filter RViz is disabled here because the A-LOAM mapping RViz
+    is opened below.
+  -->
+  <include file="$(find rslidar_sdk)/launch/test/start_dynamic_filter_aloam.launch">
+    <arg name="run_lidar" value="$(arg run_lidar)"/>
+    <arg name="run_aloam" value="$(arg run_aloam)"/>
+    <arg name="rviz" value="false"/>
+    <arg name="raw_cloud_topic" value="$(arg raw_cloud_topic)"/>
+    <arg name="aloam_odom_topic" value="$(arg aloam_odom_topic)"/>
+    <arg name="static_cloud_topic" value="$(arg static_cloud_topic)"/>
+    <arg name="dynamic_candidates_topic" value="$(arg dynamic_candidates_topic)"/>
+    <arg name="static_map_topic" value="$(arg filtered_map_topic)"/>
+    <arg name="horizontal_angle_filter_enabled" value="true"/>
+    <arg name="horizontal_angle_min_deg" value="$(arg horizontal_angle_min_deg)"/>
+    <arg name="horizontal_angle_max_deg" value="$(arg horizontal_angle_max_deg)"/>
+    <arg name="mapping_skip_frame" value="$(arg mapping_skip_frame)"/>
+    <arg name="voxel_size_m" value="$(arg voxel_size_m)"/>
+    <arg name="min_static_age_s" value="$(arg min_static_age_s)"/>
+    <arg name="min_static_scans" value="$(arg min_static_scans)"/>
+    <arg name="max_observation_gap_s" value="$(arg max_observation_gap_s)"/>
+    <arg name="neighbor_support_gap_s" value="$(arg neighbor_support_gap_s)"/>
+    <arg name="max_odom_gap_s" value="$(arg max_odom_gap_s)"/>
+    <arg name="deskew" value="$(arg deskew)"/>
+    <arg name="max_scan_duration_s" value="$(arg max_scan_duration_s)"/>
+    <arg name="evidence_timeout_s" value="$(arg evidence_timeout_s)"/>
+  </include>
+
+  <node if="$(arg rviz)"
+        launch-prefix="nice"
+        pkg="rviz"
+        type="rviz"
+        name="rviz_aloam_lidar_only"
+        args="-d $(find aloam_velodyne)/rviz_cfg/aloam_velodyne.rviz">
+    <!-- Display the accumulated static map instead of A-LOAM's raw map. -->
+    <remap from="/laser_cloud_map" to="$(arg filtered_map_topic)"/>
+  </node>
+</launch>

@@ -1,0 +1,120 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    Campus exploration with the physical Warthog Gazebo model and controller.
+    The campus world, VLP-16 and camera settings come from vehicle_simulator,
+    but vehicleSimulator itself is deliberately not started: wheel contact,
+    skid-steer motion and odometry are owned by Warthog ros_control.
+  -->
+  <arg name="use_sim_time" default="true"/>
+  <arg name="gazebo_gui" default="false"/>
+  <arg name="gazebo_headless" default="false"/>
+  <arg name="paused" default="false"/>
+  <arg name="launch_rviz" default="true"/>
+  <arg name="enable_joy" default="false"/>
+
+  <arg name="spawn_x" default="0.0"/>
+  <arg name="spawn_y" default="0.0"/>
+  <arg name="spawn_z" default="1.0"/>
+  <arg name="spawn_yaw" default="0.0"/>
+
+  <arg name="max_speed" default="0.50"/>
+  <arg name="autonomy_speed" default="0.50"/>
+  <arg name="command_output_enabled" default="true"/>
+  <arg name="world_file"
+       default="$(find velicle_outdoor)/world/campus_warthog.world"/>
+  <arg name="overall_map_file"
+       default="$(find vehicle_simulator)/mesh/campus/preview/pointcloud.ply"/>
+
+  <param name="/use_sim_time" value="$(arg use_sim_time)"/>
+
+  <!-- Keep ros_control joint states separate, then merge the passive
+       suspension joints before robot_state_publisher consumes them. -->
+  <group>
+    <remap from="/joint_states" to="/gazebo_joint_states"/>
+    <include file="$(find gazebo_ros)/launch/empty_world.launch">
+      <arg name="paused" value="$(arg paused)"/>
+      <arg name="use_sim_time" value="$(arg use_sim_time)"/>
+      <arg name="gui" value="$(arg gazebo_gui)"/>
+      <arg name="headless" value="$(arg gazebo_headless)"/>
+      <arg name="world_name" value="$(arg world_file)"/>
+    </include>
+  </group>
+
+  <!-- Use the stock Warthog URDF and inject only the old campus sensors via
+       WARTHOG_URDF_EXTRAS in this package's simulation-only config. -->
+  <param name="robot_description"
+         command="$(find warthog_description)/scripts/env_run
+                  $(find velicle_outdoor)/config/warthog_campus_sim
+                  $(find xacro)/xacro
+                  $(find warthog_description)/urdf/warthog.urdf.xacro
+                  sim_nav_sensors:=false --inorder"/>
+
+  <node pkg="robot_state_publisher"
+        type="robot_state_publisher"
+        name="robot_state_publisher"/>
+
+  <node pkg="joint_state_publisher"
+        type="joint_state_publisher"
+        name="joint_state_publisher">
+    <param name="rate" value="50"/>
+    <rosparam param="source_list">[/gazebo_joint_states]</rosparam>
+  </node>
+
+  <!-- Do not use warthog_control/control.launch here: its spawner times out
+       while Gazebo is still loading the large campus mesh.  Load the same
+       controller configuration, but wait indefinitely for gazebo_ros_control
+       to advertise controller_manager after the Warthog has been spawned. -->
+  <rosparam command="load"
+            file="$(find warthog_control)/config/control.yaml"/>
+
+  <!-- control.yaml disables this TF for the real localization stack.  This
+       self-contained simulation needs odom -> base_link for its RobotModel. -->
+  <param name="/warthog_velocity_controller/enable_odom_tf" value="true"/>
+
+  <node pkg="controller_manager"
+        type="spawner"
+        name="controller_spawner"
+        args="warthog_joint_publisher warthog_velocity_controller --no-timeout"/>
+
+  <include file="$(find warthog_control)/launch/teleop.launch">
+    <arg name="enable_joy" value="$(arg enable_joy)"/>
+  </include>
+
+  <node pkg="gazebo_ros"
+        type="spawn_model"
+        name="spawn_warthog_campus"
+        args="-urdf -model warthog -param robot_description
+              -x $(arg spawn_x) -y $(arg spawn_y) -z $(arg spawn_z)
+              -R 0 -P 0 -Y $(arg spawn_yaw)"/>
+
+  <!-- Reuse the real-Warthog campus pipeline.  Real drivers and EKF are off;
+       Gazebo wheel odometry, IMU and the old VLP-16 are its sensor inputs. -->
+  <include file="$(find velicle_outdoor)/launch/system_campus_outdoor.launch">
+    <arg name="use_sim_time" value="$(arg use_sim_time)"/>
+    <arg name="run_lidar" value="false"/>
+    <arg name="run_local_odom_imu" value="false"/>
+    <arg name="run_imu_driver" value="false"/>
+    <arg name="odom_topic" value="/warthog_velocity_controller/odom"/>
+    <arg name="imu_topic" value="/imu/data"/>
+    <arg name="cloud_topic" value="/velodyne_points"/>
+    <arg name="map_frame" value="map"/>
+    <arg name="odom_frame" value="odom"/>
+    <arg name="base_frame" value="base_link"/>
+    <arg name="lidar_frame" value="velodyne"/>
+    <arg name="lidar_x" value="0.0"/>
+    <arg name="lidar_y" value="0.0"/>
+    <arg name="lidar_z" value="0.93"/>
+    <arg name="base_height_above_ground" value="0.30"/>
+    <arg name="publish_map_to_odom_identity" value="true"/>
+    <arg name="use_imu_roll_pitch" value="true"/>
+    <arg name="max_speed" value="$(arg max_speed)"/>
+    <arg name="autonomy_speed" value="$(arg autonomy_speed)"/>
+    <arg name="command_output_enabled"
+         value="$(arg command_output_enabled)"/>
+    <arg name="run_ps3joy" value="false"/>
+    <arg name="run_rviz" value="$(arg launch_rviz)"/>
+    <arg name="run_saved_map_visualization" value="true"/>
+    <arg name="overall_map_file" value="$(arg overall_map_file)"/>
+  </include>
+</launch>

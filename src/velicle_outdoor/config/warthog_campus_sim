@@ -1,0 +1,2 @@
+# Extra URDF loaded only by system_campus_warthog_sim.launch.
+WARTHOG_URDF_EXTRAS=$(rospack find velicle_outdoor)/urdf/campus_sim_sensors.urdf.xacro
