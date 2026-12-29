@@ -80,6 +80,8 @@ class OutdoorSensorInterface {
                                    "/rslidar_points");
     private_nh_.param<std::string>("state_topic", state_topic_,
                                    "/state_estimation");
+    private_nh_.param<std::string>("scan_state_topic", scan_state_topic_,
+                                   "/velicle_outdoor/state_at_scan");
     private_nh_.param<std::string>("registered_cloud_topic",
                                    registered_cloud_topic_,
                                    "/registered_scan");
@@ -136,6 +138,8 @@ class OutdoorSensorInterface {
     terrain_max_z_step_ = std::max(0.01, terrain_max_z_step_);
 
     state_publisher_ = nh_.advertise<nav_msgs::Odometry>(state_topic_, 20);
+    scan_state_publisher_ =
+        nh_.advertise<nav_msgs::Odometry>(scan_state_topic_, 5);
     registered_cloud_publisher_ =
         nh_.advertise<sensor_msgs::PointCloud2>(registered_cloud_topic_, 3);
     terrain_publisher_ =
@@ -613,7 +617,14 @@ class OutdoorSensorInterface {
         return;
       }
     }
-    publishState(*odom, imu, cloud_stamp, target_to_sensor);
+    // The scan is stamped at its first point, so this pose is at least one
+    // sweep old. Never mix it into the live state when odometry drives that
+    // topic: the path follower would see the robot jump backward every scan.
+    scan_state_publisher_.publish(
+        makeState(*odom, imu, cloud_stamp, target_to_sensor));
+    if (!publish_state_on_odom_) {
+      publishState(*odom, imu, cloud_stamp, target_to_sensor);
+    }
   }
 
   void terrainCallback(const sensor_msgs::PointCloud2ConstPtr& terrain) {
@@ -785,10 +796,10 @@ class OutdoorSensorInterface {
     return true;
   }
 
-  void publishState(const nav_msgs::Odometry& source_odom,
-                    const ImuPtr& imu,
-                    const ros::Time& stamp,
-                    const tf2::Transform& target_to_sensor) {
+  nav_msgs::Odometry makeState(const nav_msgs::Odometry& source_odom,
+                               const ImuPtr& imu,
+                               const ros::Time& stamp,
+                               const tf2::Transform& target_to_sensor) const {
     nav_msgs::Odometry state;
     state.header.stamp = stamp;
     state.header.frame_id = target_frame_;
@@ -803,6 +814,15 @@ class OutdoorSensorInterface {
       state.twist.twist.angular.x = imu->angular_velocity.x;
       state.twist.twist.angular.y = imu->angular_velocity.y;
     }
+    return state;
+  }
+
+  void publishState(const nav_msgs::Odometry& source_odom,
+                    const ImuPtr& imu,
+                    const ros::Time& stamp,
+                    const tf2::Transform& target_to_sensor) {
+    const nav_msgs::Odometry state =
+        makeState(source_odom, imu, stamp, target_to_sensor);
     state_publisher_.publish(state);
 
     {
@@ -828,6 +848,7 @@ class OutdoorSensorInterface {
   ros::Subscriber cloud_subscriber_;
   ros::Subscriber terrain_subscriber_;
   ros::Publisher state_publisher_;
+  ros::Publisher scan_state_publisher_;
   ros::Publisher registered_cloud_publisher_;
   ros::Publisher terrain_publisher_;
 
@@ -850,6 +871,7 @@ class OutdoorSensorInterface {
   std::string imu_topic_;
   std::string cloud_topic_;
   std::string state_topic_;
+  std::string scan_state_topic_;
   std::string registered_cloud_topic_;
   std::string terrain_topic_;
   std::string terrain_input_topic_;

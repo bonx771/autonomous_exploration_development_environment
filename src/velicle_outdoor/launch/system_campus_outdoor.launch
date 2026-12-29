@@ -73,14 +73,40 @@
   <arg name="max_scan_duration" default="0.20"/>
   <arg name="terrain_exclusion_radius" default="2.0"/>
 
-  <!-- Warthog geometry and conservative first-test motion limits. -->
+  <!-- Lọc vật cản giả trên dốc (terrainAnalysis).
+       terrain_max_comp_slope: độ dốc mặt đường tối đa được bù (độ); mặt
+         nghiêng hơn mức này vẫn bị coi là vật cản.
+       terrain_noise_ratio: dung sai độ cao cho mỗi mét ngoài 2 m, bù sai số
+         roll/pitch (0.01 = 3 cm ở khoảng cách 5 m).
+       terrain_decay_time: thời gian giữ điểm cũ (s). Chồng nhiều scan khi
+         pitch thay đổi làm mặt đường bị tách lớp và nhấp nháy. -->
+  <arg name="terrain_slope_compensation" default="true"/>
+  <arg name="terrain_max_comp_slope" default="15.0"/>
+  <arg name="terrain_noise_ratio" default="0.01"/>
+  <arg name="terrain_decay_time" default="0.15"/>
+
+  <!-- Hình học Warthog và giới hạn chuyển động thận trọng cho lần kiểm tra đầu tiên. -->
   <arg name="vehicle_length" default="1.52"/>
   <arg name="vehicle_width" default="1.38"/>
   <arg name="two_way_drive" default="true"/>
-  <arg name="max_speed" default="0.50"/>
+  <!-- Giới hạn chuyển động: vận tốc/gia tốc tuyến tính dùng m/s, m/s²;
+       vận tốc/gia tốc quay dùng rad/s, rad/s². Chỉ sửa các giá trị ở đây;
+       các node phía dưới sẽ lấy giá trị qua $(arg ...) nên không cần
+       cấu hình riêng từng nơi. -->
+  <!-- Vận tốc tiến/lùi tối đa. -->
+  <arg name="max_speed" default="0.80"/>
   <arg name="autonomy_mode" default="true"/>
-  <arg name="autonomy_speed" default="0.50"/>
-  <arg name="max_angular_speed" default="0.50"/>
+  <!-- Vận tốc tuyến tính mặc định khi xe chạy tự hành. -->
+  <arg name="autonomy_speed" default="0.80"/>
+  <!-- Vận tốc quay tối đa quanh trục đứng. -->
+  <arg name="max_angular_speed" default="0.60"/>
+  <!-- Gia tốc và gia tốc giảm vận tốc tuyến tính tối đa. -->
+  <arg name="max_linear_acceleration" default="0.50"/>
+  <!-- Gia tốc và gia tốc giảm vận tốc quay tối đa. -->
+  <arg name="max_angular_acceleration" default="1.50"/>
+  <!-- Sai lệch hướng (rad) mà xe vẫn được chạy tiến. Vượt mức này
+       pathFollower giảm tốc về 0 để xoay, nên quá nhỏ sẽ gây giật cục. -->
+  <arg name="heading_error_threshold" default="0.25"/>
   <arg name="command_output_enabled" default="true"/>
   <arg name="stamped_cmd_topic"
        default="/velicle_outdoor/cmd_vel_stamped"/>
@@ -139,6 +165,7 @@
     <param name="imu_topic" value="$(arg imu_topic)"/>
     <param name="cloud_topic" value="$(arg cloud_topic)"/>
     <param name="state_topic" value="/state_estimation"/>
+    <param name="scan_state_topic" value="/velicle_outdoor/state_at_scan"/>
     <param name="registered_cloud_topic" value="/registered_scan"/>
     <param name="terrain_input_topic"
            value="/velicle_outdoor/terrain_map_raw"/>
@@ -195,7 +222,12 @@
     <!-- Keep only a few recent Helios sweeps. noDecayDis must be zero here;
          otherwise old points close to the robot never expire and moving
          people leave permanent trails in the local terrain map. -->
-    <param name="decayTime" value="0.3"/>
+    <param name="decayTime" value="$(arg terrain_decay_time)"/>
+    <param name="slopeCompensation"
+           value="$(arg terrain_slope_compensation)"/>
+    <param name="maxCompSlope" value="$(arg terrain_max_comp_slope)"/>
+    <param name="disNoiseRatio" value="$(arg terrain_noise_ratio)"/>
+    <param name="disNoiseStart" value="2.0"/>
     <param name="noDecayDis" value="0.0"/>
     <param name="clearingDis" value="8.0"/>
     <param name="useSorting" value="false"/>
@@ -267,7 +299,7 @@
       <param name="useTerrainAnalysis" value="true"/>
       <param name="checkObstacle" value="true"/>
       <param name="checkRotObstacle" value="true"/>
-      <param name="adjacentRange" value="4.25"/>
+      <param name="adjacentRange" value="7.0"/>
       <param name="obstacleHeightThre" value="0.15"/>
       <param name="groundHeightThre" value="0.1"/>
       <param name="costHeightThre" value="0.1"/>
@@ -309,11 +341,14 @@
       <param name="lookAheadDis" value="0.8"/>
       <param name="yawRateGain" value="2.5"/>
       <param name="stopYawRateGain" value="2.5"/>
-      <param name="maxYawRate" value="28.0"/>
+      <!-- Chuyển max_angular_speed từ rad/s sang deg/s vì
+           pathFollower sử dụng đơn vị độ/s cho tham số maxYawRate. -->
+      <param name="maxYawRate"
+             value="$(eval float(arg('max_angular_speed')) * 180.0 / 3.141592653589793)"/>
       <param name="maxSpeed" value="$(arg max_speed)"/>
-      <param name="maxAccel" value="0.4"/>
+      <param name="maxAccel" value="$(arg max_linear_acceleration)"/>
       <param name="switchTimeThre" value="1.0"/>
-      <param name="dirDiffThre" value="0.1"/>
+      <param name="dirDiffThre" value="$(arg heading_error_threshold)"/>
       <param name="stopDisThre" value="0.3"/>
       <param name="slowDwnDisThre" value="1.2"/>
       <param name="useInclRateToSlow" value="true"/>
@@ -343,7 +378,10 @@
         type="sensorScanGeneration"
         name="sensorScanGeneration"
         output="screen"
-        required="true"/>
+        required="true">
+    <!-- Pose đúng timestamp của scan; /state_estimation chỉ còn pose mới nhất. -->
+    <remap from="/state_estimation" to="/velicle_outdoor/state_at_scan"/>
+  </node>
 
   <group ns="velicle_outdoor">
     <node pkg="velicle_outdoor"
@@ -361,8 +399,10 @@
       <param name="publish_rate" value="30.0"/>
       <param name="max_linear_speed" value="$(arg max_speed)"/>
       <param name="max_angular_speed" value="$(arg max_angular_speed)"/>
-      <param name="max_linear_acceleration" value="0.40"/>
-      <param name="max_angular_acceleration" value="0.70"/>
+      <param name="max_linear_acceleration"
+             value="$(arg max_linear_acceleration)"/>
+      <param name="max_angular_acceleration"
+             value="$(arg max_angular_acceleration)"/>
     </node>
   </group>
 
@@ -394,4 +434,3 @@
         args="-d $(find velicle_outdoor)/rviz/vehicle_outdoor.rviz"
         output="screen"/>
 </launch>
-

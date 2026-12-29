@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <math.h>
 #include <ros/ros.h>
 #include <stdio.h>
@@ -54,6 +55,14 @@ double minRelZ = -1.5;
 double maxRelZ = 0.2;
 double disRatioZ = 0.2;
 
+// Slope compensation (disabled by default, original behavior is kept).
+// The local ground gradient is removed before the elevation of a point above
+// the ground is computed, so an inclined road is not seen as an obstacle.
+bool slopeCompensation = false;
+double maxCompSlope = 15.0;    // deg, steeper surfaces remain obstacles
+double disNoiseRatio = 0.0;    // m of elevation tolerance per m of distance
+double disNoiseStart = 2.0;    // m, no tolerance is applied closer than this
+
 // terrain voxel parameters
 float terrainVoxelSize = 1.0;
 int terrainVoxelShiftX = 0;
@@ -86,6 +95,10 @@ float planarVoxelElev[planarVoxelNum] = {0};
 int planarVoxelEdge[planarVoxelNum] = {0};
 int planarVoxelDyObs[planarVoxelNum] = {0};
 vector<float> planarPointElev[planarVoxelNum];
+float planarVoxelMinZ[planarVoxelNum] = {0};
+bool planarVoxelValid[planarVoxelNum] = {false};
+float planarGradX[planarVoxelNum] = {0};
+float planarGradY[planarVoxelNum] = {0};
 
 double laserCloudTime = 0;
 bool newlaserCloud = false;
@@ -103,6 +116,93 @@ float sinVehiclePitch = 0, cosVehiclePitch = 0;
 float sinVehicleYaw = 0, cosVehicleYaw = 0;
 
 pcl::VoxelGrid<pcl::PointXYZI> downSizeFilter;
+
+int planarIndex(float offset) {
+  return int(floor((offset + planarVoxelSize / 2) / planarVoxelSize)) +
+         planarVoxelHalfWidth;
+}
+
+// Median slope between ground cells 0.6 - 1.0 m apart, in a window of +-1.4 m.
+// With a median, a step or an isolated obstacle does not tilt the estimate.
+float medianSlope(int cenX, int cenY, bool alongX, vector<float> &slopes) {
+  const int halfWindow = 7;
+  const int minSlopeNum = 10;
+  slopes.clear();
+  int minX = max(0, cenX - halfWindow);
+  int maxX = min(planarVoxelWidth - 1, cenX + halfWindow);
+  int minY = max(0, cenY - halfWindow);
+  int maxY = min(planarVoxelWidth - 1, cenY + halfWindow);
+  for (int x = minX; x <= maxX; x++) {
+    for (int y = minY; y <= maxY; y++) {
+      int ind = planarVoxelWidth * x + y;
+      if (!planarVoxelValid[ind])
+        continue;
+      for (int step = 3; step <= 5; step++) {
+        int x2 = alongX ? x + step : x;
+        int y2 = alongX ? y : y + step;
+        if (x2 > maxX || y2 > maxY)
+          break;
+        int ind2 = planarVoxelWidth * x2 + y2;
+        if (planarVoxelValid[ind2])
+          slopes.push_back((planarVoxelMinZ[ind2] - planarVoxelMinZ[ind]) /
+                           (step * planarVoxelSize));
+      }
+    }
+  }
+  if (int(slopes.size()) < minSlopeNum)
+    return 0;
+  nth_element(slopes.begin(), slopes.begin() + slopes.size() / 2,
+              slopes.end());
+  return slopes[slopes.size() / 2];
+}
+
+void estimateGroundGradient(const pcl::PointCloud<pcl::PointXYZI> &cloud) {
+  for (int i = 0; i < planarVoxelNum; i++) {
+    planarVoxelValid[i] = false;
+    planarGradX[i] = 0;
+    planarGradY[i] = 0;
+  }
+  for (size_t i = 0; i < cloud.points.size(); i++) {
+    const pcl::PointXYZI &p = cloud.points[i];
+    if (p.z - vehicleZ <= minRelZ || p.z - vehicleZ >= maxRelZ)
+      continue;
+    int indX = planarIndex(p.x - vehicleX);
+    int indY = planarIndex(p.y - vehicleY);
+    if (indX < 0 || indX >= planarVoxelWidth || indY < 0 ||
+        indY >= planarVoxelWidth)
+      continue;
+    int ind = planarVoxelWidth * indX + indY;
+    if (!planarVoxelValid[ind] || p.z < planarVoxelMinZ[ind]) {
+      planarVoxelMinZ[ind] = p.z;
+      planarVoxelValid[ind] = true;
+    }
+  }
+
+  const float maxGrad = tan(maxCompSlope * PI / 180.0);
+  vector<float> slopes;
+  for (int x = 0; x < planarVoxelWidth; x++) {
+    for (int y = 0; y < planarVoxelWidth; y++) {
+      int ind = planarVoxelWidth * x + y;
+      if (!planarVoxelValid[ind])
+        continue;
+      float gradX = medianSlope(x, y, true, slopes);
+      float gradY = medianSlope(x, y, false, slopes);
+      float grad = sqrt(gradX * gradX + gradY * gradY);
+      float scale = grad > maxGrad ? maxGrad / grad : 1.0;
+      planarGradX[ind] = gradX * scale;
+      planarGradY[ind] = gradY * scale;
+    }
+  }
+}
+
+// height the inclined ground gains from the center of a planar voxel to a point
+float slopeOffset(const pcl::PointXYZI &p, int indX, int indY) {
+  int ind = planarVoxelWidth * indX + indY;
+  return planarGradX[ind] * (p.x - vehicleX -
+                             planarVoxelSize * (indX - planarVoxelHalfWidth)) +
+         planarGradY[ind] * (p.y - vehicleY -
+                             planarVoxelSize * (indY - planarVoxelHalfWidth));
+}
 
 // state estimation callback function
 void odometryHandler(const nav_msgs::Odometry::ConstPtr &odom) {
@@ -222,6 +322,10 @@ int main(int argc, char **argv) {
   nhPrivate.getParam("minRelZ", minRelZ);
   nhPrivate.getParam("maxRelZ", maxRelZ);
   nhPrivate.getParam("disRatioZ", disRatioZ);
+  nhPrivate.getParam("slopeCompensation", slopeCompensation);
+  nhPrivate.getParam("maxCompSlope", maxCompSlope);
+  nhPrivate.getParam("disNoiseRatio", disNoiseRatio);
+  nhPrivate.getParam("disNoiseStart", disNoiseStart);
 
   ros::Subscriber subOdometry =
       nh.subscribe<nav_msgs::Odometry>("/state_estimation", 5, odometryHandler);
@@ -397,6 +501,9 @@ int main(int argc, char **argv) {
         planarPointElev[i].clear();
       }
 
+      if (slopeCompensation)
+        estimateGroundGradient(*terrainCloud);
+
       int terrainCloudSize = terrainCloud->points.size();
       for (int i = 0; i < terrainCloudSize; i++) {
         point = terrainCloud->points[i];
@@ -419,7 +526,10 @@ int main(int argc, char **argv) {
               if (indX + dX >= 0 && indX + dX < planarVoxelWidth &&
                   indY + dY >= 0 && indY + dY < planarVoxelWidth) {
                 planarPointElev[planarVoxelWidth * (indX + dX) + indY + dY]
-                    .push_back(point.z);
+                    .push_back(slopeCompensation
+                                   ? point.z - slopeOffset(point, indX + dX,
+                                                           indY + dY)
+                                   : point.z);
               }
             }
           }
@@ -564,8 +674,16 @@ int main(int argc, char **argv) {
                 !clearDyObs) {
               float disZ =
                   point.z - planarVoxelElev[planarVoxelWidth * indX + indY];
+              if (slopeCompensation)
+                disZ -= slopeOffset(point, indX, indY);
               if (considerDrop)
                 disZ = fabs(disZ);
+              if (disNoiseRatio > 0) {
+                float dis = sqrt((point.x - vehicleX) * (point.x - vehicleX) +
+                                 (point.y - vehicleY) * (point.y - vehicleY));
+                if (dis > disNoiseStart)
+                  disZ = max(0.0, disZ - disNoiseRatio * (dis - disNoiseStart));
+              }
               int planarPointElevSize =
                   planarPointElev[planarVoxelWidth * indX + indY].size();
               if (disZ >= 0 && disZ < vehicleHeight &&
