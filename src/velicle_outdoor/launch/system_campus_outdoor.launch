@@ -65,13 +65,15 @@
   <arg name="terrain_z_smoothing" default="0.20"/>
   <arg name="terrain_max_z_step" default="0.20"/>
   <!-- Outdoor-only LiDAR cleanup. The raw Helios cloud is deskewed using its
-       per-point timestamp before registration. /terrain_map then excludes a
-       2 m horizontal radius around the current LiDAR position. -->
+       per-point timestamp before registration. Points on the robot itself are
+       removed by a box of the real body size (see self filter below), so
+       terrain_exclusion_radius stays 0: a circular hole would hide obstacles
+       from the footprint check exactly when they get close. -->
   <arg name="enable_lidar_deskew" default="true"/>
   <arg name="lidar_point_time_field" default="timestamp"/>
   <arg name="deskew_time_step" default="0.002"/>
   <arg name="max_scan_duration" default="0.20"/>
-  <arg name="terrain_exclusion_radius" default="2.0"/>
+  <arg name="terrain_exclusion_radius" default="0.0"/>
 
   <!-- Lọc vật cản giả trên dốc (terrainAnalysis).
        terrain_max_comp_slope: độ dốc mặt đường tối đa được bù (độ); mặt
@@ -89,6 +91,47 @@
   <arg name="vehicle_length" default="1.52"/>
   <arg name="vehicle_width" default="1.38"/>
   <arg name="two_way_drive" default="true"/>
+
+  <!-- Kiểm tra va chạm theo footprint thật (localPlanner). vehicle_length và
+       vehicle_width khớp URDF Warthog (1.524 x 1.391 m, đối xứng quanh
+       base_link). Footprint không bao giờ đổi theo pathScale.
+       use_footprint_collision: tắt = kiểm tra CMU gốc, chỉ để so sánh trong
+         mô phỏng/rosbag. Khi tắt mà use_sim_time=false thì lệnh ra xe bị khóa.
+       footprint_safety_margin: vùng cấm cứng quanh thân xe (m). 0 = chỉ cấm
+         chạm thân xe; vật ở gần không làm xe dừng, xe chỉ ưu tiên đi xa vật
+         (xem preferred_clearance).
+       footprint_sample_step: bước lấy mẫu pose dọc quỹ đạo (m); phần giữa hai
+         mẫu được phủ bằng biên bù tính từ bước này.
+       footprint_rollout_margin: khoảng cách tối thiểu (m) khi dự đoán 2 s
+         chuyển động thật (đang có vận tốc/đang quay) trước khi bám được path. -->
+  <arg name="use_footprint_collision" default="true"/>
+  <arg name="footprint_safety_margin" default="0.0"/>
+  <arg name="footprint_sample_step" default="0.05"/>
+  <arg name="footprint_rollout_margin" default="0.0"/>
+  <!-- Tâm thân xe so với tâm điều khiển (base_link), m. -->
+  <arg name="footprint_center_x" default="0.0"/>
+  <arg name="footprint_center_y" default="0.0"/>
+  <!-- Ưu tiên quỹ đạo xa vật cản. clearance_weight 0..1: phần điểm bị trừ khi
+       quỹ đạo sát biên an toàn; không trừ khi cách thân xe hơn
+       preferred_clearance (m, phải lớn hơn footprint_safety_margin). -->
+  <arg name="use_clearance_cost" default="true"/>
+  <arg name="clearance_weight" default="0.5"/>
+  <arg name="preferred_clearance" default="0.4"/>
+  <!-- Nhớ vật cản gần: chắn bùn che tia LiDAR nên vật thấp sát xe bị khuất.
+       Vật chỉ bị quên khi đáng lẽ phải thấy mà không thấy trong
+       obstacle_memory_clear_time (s), hoặc sau obstacle_memory_max_time (s) kể
+       từ lần cuối thấy. Chỉ nhớ vật đứng yên từ 1 s, không nhớ người đi ngang.
+       Xóa tay: publish /map_clearing. -->
+  <arg name="use_obstacle_memory" default="true"/>
+  <arg name="obstacle_memory_range" default="3.0"/>
+  <arg name="obstacle_memory_clear_time" default="2.0"/>
+  <arg name="obstacle_memory_max_time" default="4.0"/>
+  <!-- Cụm ít hơn số điểm này (trong khoảng 0.3 m) là vết nhiễu, bỏ qua. -->
+  <arg name="min_obstacle_points" default="3"/>
+  <!-- Phải khớp min_distance trong rslidar_sdk/config/config.yaml (m). -->
+  <arg name="lidar_min_range" default="1.2"/>
+  <!-- Terrain map, odometry hoặc path cũ hơn mức này (s) thì dừng. -->
+  <arg name="planner_data_timeout" default="0.5"/>
   <!-- Giới hạn chuyển động: vận tốc/gia tốc tuyến tính dùng m/s, m/s²;
        vận tốc/gia tốc quay dùng rad/s, rad/s². Chỉ sửa các giá trị ở đây;
        các node phía dưới sẽ lấy giá trị qua $(arg ...) nên không cần
@@ -191,6 +234,13 @@
     <param name="max_scan_duration" value="$(arg max_scan_duration)"/>
     <param name="terrain_exclusion_radius"
            value="$(arg terrain_exclusion_radius)"/>
+    <!-- Kích thước thân thật + 2 cm nhiễu LiDAR, không gồm safety margin. -->
+    <param name="self_filter_half_length"
+           value="$(eval float(arg('vehicle_length')) / 2 + 0.02)"/>
+    <param name="self_filter_half_width"
+           value="$(eval float(arg('vehicle_width')) / 2 + 0.02)"/>
+    <param name="self_filter_min_z" value="-0.45"/>
+    <param name="self_filter_max_z" value="1.30"/>
     <param name="adjust_z_from_terrain"
            value="$(arg adjust_z_from_terrain)"/>
     <param name="base_height_above_ground"
@@ -325,6 +375,41 @@
       <param name="joyToSpeedDelay" value="2.0"/>
       <param name="joyToCheckObstacleDelay" value="5.0"/>
       <param name="goalClearRange" value="0.5"/>
+      <param name="useFootprintCollisionCheck"
+             value="$(arg use_footprint_collision)"/>
+      <param name="footprintSafetyMargin"
+             value="$(arg footprint_safety_margin)"/>
+      <param name="footprintSampleStep" value="$(arg footprint_sample_step)"/>
+      <param name="footprintRolloutMargin"
+             value="$(arg footprint_rollout_margin)"/>
+      <param name="footprintCenterX" value="$(arg footprint_center_x)"/>
+      <param name="footprintCenterY" value="$(arg footprint_center_y)"/>
+      <param name="useClearanceCost" value="$(arg use_clearance_cost)"/>
+      <param name="clearanceWeight" value="$(arg clearance_weight)"/>
+      <param name="preferredClearance" value="$(arg preferred_clearance)"/>
+      <param name="useObstacleMemory" value="$(arg use_obstacle_memory)"/>
+      <param name="obstacleMemoryRange" value="$(arg obstacle_memory_range)"/>
+      <param name="obstacleMemoryClearTime"
+             value="$(arg obstacle_memory_clear_time)"/>
+      <param name="obstacleMemoryMaxTime"
+             value="$(arg obstacle_memory_max_time)"/>
+      <param name="minObstaclePoints" value="$(arg min_obstacle_points)"/>
+      <param name="lidarMinRange" value="$(arg lidar_min_range)"/>
+      <param name="terrainTimeout" value="$(arg planner_data_timeout)"/>
+      <param name="odomTimeout" value="$(arg planner_data_timeout)"/>
+      <!-- LiDAR trên base_link và trên mặt đất: bù lệch tâm khi xe nghiêng. -->
+      <param name="sensorOffsetZ" value="$(arg lidar_z)"/>
+      <param name="sensorHeight"
+             value="$(eval float(arg('lidar_z')) + float(arg('base_height_above_ground')))"/>
+      <!-- Mô hình của pathFollower/bridge, phải khớp các tham số bên dưới. -->
+      <param name="followerLookAheadDis" value="0.8"/>
+      <param name="followerYawRateGain" value="2.5"/>
+      <param name="followerMaxYawRate" value="$(arg max_angular_speed)"/>
+      <param name="followerMaxAccel" value="$(arg max_linear_acceleration)"/>
+      <param name="followerMaxYawAccel" value="$(arg max_angular_acceleration)"/>
+      <param name="followerDirDiffThre" value="$(arg heading_error_threshold)"/>
+      <param name="followerStopDisThre" value="0.3"/>
+      <param name="followerSlowDwnDisThre" value="1.2"/>
       <param name="goalX" value="0.0"/>
       <param name="goalY" value="0.0"/>
     </node>
@@ -337,6 +422,9 @@
       <param name="sensorOffsetX" value="$(arg lidar_x)"/>
       <param name="sensorOffsetY" value="$(arg lidar_y)"/>
       <param name="pubSkipNum" value="1"/>
+      <!-- Không bám tiếp path cũ khi localPlanner hoặc odometry ngừng cập nhật. -->
+      <param name="pathTimeout" value="$(arg planner_data_timeout)"/>
+      <param name="stopAtSwitchHold" value="$(arg use_footprint_collision)"/>
       <param name="twoWayDrive" value="$(arg two_way_drive)"/>
       <param name="lookAheadDis" value="0.8"/>
       <param name="yawRateGain" value="2.5"/>
@@ -394,6 +482,9 @@
       <param name="emergency_stop_topic"
              value="/velicle_outdoor/emergency_stop"/>
       <param name="enabled_on_start" value="$(arg command_output_enabled)"/>
+      <!-- Không cho chạy xe thật với bộ kiểm tra va chạm cũ. -->
+      <param name="output_locked"
+             value="$(eval not arg('use_footprint_collision') and not arg('use_sim_time'))"/>
       <param name="allow_reverse" value="$(arg two_way_drive)"/>
       <param name="command_timeout" value="0.30"/>
       <param name="publish_rate" value="30.0"/>

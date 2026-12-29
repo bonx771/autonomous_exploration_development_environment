@@ -19,6 +19,8 @@ class CmdVelSafetyBridge {
                                    emergency_stop_topic_,
                                    "/velicle_outdoor/emergency_stop");
     private_nh_.param("enabled_on_start", enabled_, false);
+    private_nh_.param("output_locked", output_locked_, false);
+    if (output_locked_) enabled_ = false;
     private_nh_.param("allow_reverse", allow_reverse_, false);
     private_nh_.param("command_timeout", command_timeout_, 0.30);
     private_nh_.param("publish_rate", publish_rate_, 30.0);
@@ -55,6 +57,10 @@ class CmdVelSafetyBridge {
                     << input_topic_ << " (TwistStamped) -> " << output_topic_
                     << " (Twist), limits " << max_linear_speed_ << " m/s and "
                     << max_angular_speed_ << " rad/s.");
+    if (output_locked_) {
+      ROS_ERROR("Command output is LOCKED: the footprint collision check is "
+                "off, which is only allowed in simulation or bag replay.");
+    }
   }
 
  private:
@@ -96,6 +102,12 @@ class CmdVelSafetyBridge {
   bool setEnabled(std_srvs::SetBool::Request& request,
                   std_srvs::SetBool::Response& response) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (request.data && output_locked_) {
+      response.success = false;
+      response.message = "output is locked: footprint collision check is off";
+      ROS_ERROR_STREAM("Outdoor command bridge: " << response.message);
+      return true;
+    }
     enabled_ = request.data;
     desired_command_ = geometry_msgs::Twist();
     output_command_ = geometry_msgs::Twist();
@@ -169,6 +181,7 @@ class CmdVelSafetyBridge {
   ros::Time last_update_;
   bool have_command_ = false;
   bool enabled_ = false;
+  bool output_locked_ = false;
   bool emergency_stop_ = false;
   bool allow_reverse_ = false;
 

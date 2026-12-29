@@ -114,6 +114,10 @@ class OutdoorSensorInterface {
     private_nh_.param("max_scan_duration", max_scan_duration_, 0.20);
     private_nh_.param("terrain_exclusion_radius", terrain_exclusion_radius_,
                       2.0);
+    private_nh_.param("self_filter_half_length", self_half_length_, 0.0);
+    private_nh_.param("self_filter_half_width", self_half_width_, 0.0);
+    private_nh_.param("self_filter_min_z", self_min_z_, -0.45);
+    private_nh_.param("self_filter_max_z", self_max_z_, 1.30);
     private_nh_.param("adjust_z_from_terrain", adjust_z_from_terrain_, true);
     private_nh_.param("base_height_above_ground", base_height_above_ground_,
                       0.30);
@@ -165,6 +169,11 @@ class OutdoorSensorInterface {
                     << " in frame " << target_frame_);
     ROS_INFO("Outdoor terrain filter: %.2f m exclusion radius; deskew %s.",
              terrain_exclusion_radius_, enable_deskew_ ? "enabled" : "disabled");
+    if (selfFilterEnabled()) {
+      ROS_INFO("Self filter: body box +-%.2f x +-%.2f m, z %.2f..%.2f m in %s.",
+               self_half_length_, self_half_width_, self_min_z_, self_max_z_,
+               base_frame_.c_str());
+    }
   }
 
  private:
@@ -341,6 +350,10 @@ class OutdoorSensorInterface {
     return true;
   }
 
+  bool selfFilterEnabled() const {
+    return self_half_length_ > 0.0 && self_half_width_ > 0.0;
+  }
+
   bool pointStamp(double raw_time,
                   const ros::Time& cloud_stamp,
                   ros::Time& point_stamp) const {
@@ -416,6 +429,21 @@ class OutdoorSensorInterface {
 
     tf2::Transform target_to_odom = tf2::Transform::getIdentity();
     tf2::Transform base_to_cloud = tf2::Transform::getIdentity();
+    // Returns from the robot itself are removed in the rigid body frame, where
+    // neither odometry nor deskew errors can move the box onto an obstacle.
+    tf2::Transform self_transform = tf2::Transform::getIdentity();
+    if (selfFilterEnabled() && cloud.header.frame_id != base_frame_) {
+      try {
+        const geometry_msgs::TransformStamped transform =
+            tf_buffer_.lookupTransform(base_frame_, cloud.header.frame_id,
+                                       cloud_stamp, ros::Duration(tf_timeout_));
+        tf2::fromMsg(transform.transform, self_transform);
+      } catch (const tf2::TransformException& error) {
+        ROS_WARN_THROTTLE(2.0, "Dropping LiDAR cloud, self filter has no "
+                          "extrinsics: %s", error.what());
+        return false;
+      }
+    }
     if (can_deskew) {
       const OdomPtr reference_odom =
           nearestMessage(odometry, cloud_stamp, max_odom_age_);
@@ -461,6 +489,14 @@ class OutdoorSensorInterface {
         const float z = readField<float>(point_data, *field_z);
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
           continue;
+        }
+        if (selfFilterEnabled()) {
+          const tf2::Vector3 body = self_transform * tf2::Vector3(x, y, z);
+          if (std::fabs(body.x()) <= self_half_length_ &&
+              std::fabs(body.y()) <= self_half_width_ &&
+              body.z() >= self_min_z_ && body.z() <= self_max_z_) {
+            continue;
+          }
         }
 
         tf2::Transform point_transform = fallback_transform;
@@ -897,6 +933,10 @@ class OutdoorSensorInterface {
   double deskew_time_step_ = 0.002;
   double max_scan_duration_ = 0.20;
   double terrain_exclusion_radius_ = 2.0;
+  double self_half_length_ = 0.0;
+  double self_half_width_ = 0.0;
+  double self_min_z_ = -0.45;
+  double self_max_z_ = 1.30;
   double base_height_above_ground_ = 0.30;
   double terrain_radius_ = 0.8;
   double terrain_ground_intensity_threshold_ = 0.10;

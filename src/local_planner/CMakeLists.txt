@@ -12,6 +12,7 @@ find_package(catkin REQUIRED COMPONENTS
   std_msgs
   sensor_msgs
   pcl_ros
+  visualization_msgs
 )
 
 find_package(PCL REQUIRED)
@@ -26,6 +27,7 @@ catkin_package(
   std_msgs
   sensor_msgs
   pcl_ros
+  visualization_msgs
 )
 
 ###########
@@ -68,3 +70,10 @@ install(DIRECTORY launch/
 install(DIRECTORY paths/
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/paths
 )
+
+if(CATKIN_ENABLE_TESTING)
+  catkin_add_gtest(footprint_test test/footprint_test.cpp)
+  if(TARGET footprint_test)
+    target_compile_definitions(footprint_test PRIVATE PATH_FOLDER="${PROJECT_SOURCE_DIR}/paths")
+  endif()
+endif()

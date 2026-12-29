@@ -59,6 +59,8 @@ bool noRotAtGoal = true;
 bool autonomyMode = false;
 double autonomySpeed = 1.0;
 double joyToSpeedDelay = 2.0;
+double pathTimeout = 0;    // s without a new path or odometry before stopping, 0: off
+bool stopAtSwitchHold = false;
 
 float joySpeed = 0;
 float joySpeedRaw = 0;
@@ -83,6 +85,7 @@ float vehicleYawRate = 0;
 float vehicleSpeed = 0;
 
 double odomTime = 0;
+double pathTime = 0;
 double joyTime = 0;
 double slowInitTime = 0;
 double stopInitTime = false;
@@ -120,7 +123,14 @@ void odomHandler(const nav_msgs::Odometry::ConstPtr& odomIn)
 void pathHandler(const nav_msgs::Path::ConstPtr& pathIn)
 {
   int pathSize = pathIn->poses.size();
-  path.poses.resize(pathSize);
+  pathTime = ros::Time::now().toSec();
+  if (pathSize == 0) {
+    // An empty path means stop; the loop below needs at least one pose.
+    ROS_WARN_THROTTLE(2.0, "pathFollower received an empty path: stopping.");
+    path.poses.assign(1, geometry_msgs::PoseStamped());
+  } else {
+    path.poses.resize(pathSize);
+  }
   for (int i = 0; i < pathSize; i++) {
     path.poses[i].pose.position.x = pathIn->poses[i].pose.position.x;
     path.poses[i].pose.position.y = pathIn->poses[i].pose.position.y;
@@ -212,6 +222,8 @@ int main(int argc, char** argv)
   nhPrivate.getParam("autonomyMode", autonomyMode);
   nhPrivate.getParam("autonomySpeed", autonomySpeed);
   nhPrivate.getParam("joyToSpeedDelay", joyToSpeedDelay);
+  nhPrivate.getParam("pathTimeout", pathTimeout);
+  nhPrivate.getParam("stopAtSwitchHold", stopAtSwitchHold);
 
   ros::Subscriber subOdom = nh.subscribe<nav_msgs::Odometry> ("/state_estimation", 5, odomHandler);
 
@@ -245,6 +257,15 @@ int main(int argc, char** argv)
       float vehicleYRel = -sin(vehicleYawRec) * (vehicleX - vehicleXRec) 
                         + cos(vehicleYawRec) * (vehicleY - vehicleYRec);
 
+      if (pathTimeout > 0) {
+        double now = ros::Time::now().toSec();
+        if (fabs(now - pathTime) > pathTimeout || fabs(now - odomTime) > pathTimeout) {
+          ROS_WARN_THROTTLE(2.0, "pathFollower stop: path is %.2f s and odometry %.2f s old.", now - pathTime, now - odomTime);
+          path.poses.assign(1, geometry_msgs::PoseStamped());
+          pathPointID = 0;
+        }
+      }
+
       int pathSize = path.poses.size();
       float endDisX = path.poses[pathSize - 1].pose.position.x - vehicleXRel;
       float endDisY = path.poses[pathSize - 1].pose.position.y - vehicleYRel;
@@ -273,6 +294,7 @@ int main(int argc, char** argv)
       if (dirDiff > PI) dirDiff -= 2 * PI;
       else if (dirDiff < -PI) dirDiff += 2 * PI;
 
+      bool switchHold = false;
       if (twoWayDrive) {
         double time = ros::Time::now().toSec();
         if (fabs(dirDiff) > PI / 2 && navFwd && time - switchTime > switchTimeThre) {
@@ -281,6 +303,10 @@ int main(int argc, char** argv)
         } else if (fabs(dirDiff) < PI / 2 && !navFwd && time - switchTime > switchTimeThre) {
           navFwd = true;
           switchTime = time;
+        } else if (stopAtSwitchHold && (fabs(dirDiff) > PI / 2) == navFwd) {
+          // The planner checked the turn for the other driving direction. Wait
+          // for the switch instead of turning more than 90 deg the other way.
+          switchHold = true;
         }
       }
 
@@ -303,7 +329,9 @@ int main(int argc, char** argv)
         vehicleYawRate = 0;
       }
 
-      if (pathSize <= 1) {
+      if (switchHold) vehicleYawRate = 0;
+
+      if (pathSize <= 1 || switchHold) {
         joySpeed2 = 0;
       } else if (endDis / slowDwnDisThre < joySpeed) {
         joySpeed2 *= endDis / slowDwnDisThre;

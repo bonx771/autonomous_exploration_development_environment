@@ -359,6 +359,30 @@ Visualization Manager:
       Use Fixed Frame: true
       Use rainbow: true
       Value: true
+    - Class: rviz/Marker
+      Enabled: true
+      Marker Topic: /local_planner/robot_footprint
+      Name: RobotFootprint
+      Namespaces:
+        {}
+      Queue Size: 10
+      Value: true
+    - Class: rviz/Marker
+      Enabled: true
+      Marker Topic: /local_planner/selected_swept_footprint
+      Name: SelectedSweptFootprint
+      Namespaces:
+        {}
+      Queue Size: 10
+      Value: true
+    - Class: rviz/Marker
+      Enabled: false
+      Marker Topic: /local_planner/collision_points
+      Name: CollisionPoints
+      Namespaces:
+        {}
+      Queue Size: 10
+      Value: false
   Enabled: true
   Global Options:
     Background Color: 0; 0; 0

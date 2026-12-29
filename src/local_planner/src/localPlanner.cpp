@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <math.h>
 #include <time.h>
 #include <stdio.h>
@@ -10,6 +11,8 @@
 
 #include <std_msgs/Bool.h>
 #include <std_msgs/Float32.h>
+#include <std_msgs/String.h>
+#include <visualization_msgs/Marker.h>
 #include <nav_msgs/Path.h>
 #include <nav_msgs/Odometry.h>
 #include <geometry_msgs/PointStamped.h>
@@ -26,6 +29,9 @@
 #include <pcl/point_types.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/kdtree/kdtree_flann.h>
+
+#include <local_planner/footprint_planner.h>
+#include <local_planner/obstacle_memory.h>
 
 using namespace std;
 
@@ -74,6 +80,35 @@ double joyToCheckObstacleDelay = 5.0;
 double goalClearRange = 0.5;
 double goalX = 0;
 double goalY = 0;
+
+// Footprint based collision checking. Off by default: other launch files keep
+// the original CMU behaviour.
+bool useFootprintCollision = false;
+double footprintSafetyMargin = 0.25;
+double footprintSampleStep = 0.05;
+double footprintCenterX = 0;    // body centre relative to the control centre
+double footprintCenterY = 0;
+double sensorOffsetZ = 0;       // LiDAR above base_link, for the tilt correction
+double sensorHeight = 1.23;     // LiDAR above ground, marker display only
+bool useClearanceCost = true;
+double clearanceWeight = 0.5;
+double preferredClearance = 0.4;
+double footprintRolloutMargin = 0.10;
+double terrainTimeout = 0.5;
+double odomTimeout = 0.5;
+bool useObstacleMemory = true;
+double obstacleMemoryRange = 3.0;
+double obstacleMemoryClearTime = 2.0;
+double obstacleMemoryMaxTime = 4.0;
+int minObstaclePoints = 3;      // fewer points close together are a stray return
+double lidarMinRange = 1.2;     // min_distance of the LiDAR driver
+bool publishFootprintMarkers = true;
+
+local_planner::FootprintPlanner footprintPlanner;
+local_planner::ObstacleMemory obstacleMemory;
+std::vector<char> footprintValid(36 * 343, 0);
+double terrainCloudTime = 0;
+float vehicleSpeedMeasured = 0, vehicleYawRateMeasured = 0;
 
 float joySpeed = 0;
 float joySpeedRaw = 0;
@@ -138,11 +173,19 @@ void odometryHandler(const nav_msgs::Odometry::ConstPtr& odom)
   vehicleX = odom->pose.pose.position.x - cos(yaw) * sensorOffsetX + sin(yaw) * sensorOffsetY;
   vehicleY = odom->pose.pose.position.y - sin(yaw) * sensorOffsetX - cos(yaw) * sensorOffsetY;
   vehicleZ = odom->pose.pose.position.z;
+  vehicleSpeedMeasured = odom->twist.twist.linear.x;
+  vehicleYawRateMeasured = odom->twist.twist.angular.z;
+}
+
+void clearingHandler(const std_msgs::Float32::ConstPtr& dis)
+{
+  obstacleMemory.clear();
 }
 
 void laserCloudHandler(const sensor_msgs::PointCloud2ConstPtr& laserCloud2)
 {
   if (!useTerrainAnalysis) {
+    terrainCloudTime = laserCloud2->header.stamp.toSec();
     laserCloud->clear();
     pcl::fromROSMsg(*laserCloud2, *laserCloud);
 
@@ -176,6 +219,7 @@ void laserCloudHandler(const sensor_msgs::PointCloud2ConstPtr& laserCloud2)
 void terrainCloudHandler(const sensor_msgs::PointCloud2ConstPtr& terrainCloud2)
 {
   if (useTerrainAnalysis) {
+    terrainCloudTime = terrainCloud2->header.stamp.toSec();
     terrainCloud->clear();
     pcl::fromROSMsg(*terrainCloud2, *terrainCloud);
 
@@ -490,6 +534,120 @@ void readCorrespondences()
   fclose(filePtr);
 }
 
+// Every vertex of paths.ply; readPaths() keeps only one in 31 for display.
+void readFootprintLibrary()
+{
+  string fileName = pathFolder + "/paths.ply";
+  FILE *filePtr = fopen(fileName.c_str(), "r");
+  if (filePtr == NULL) {
+    printf ("\nCannot read input files, exit.\n\n");
+    exit(1);
+  }
+  int pointNum = readPlyHeader(filePtr);
+  std::vector<std::vector<local_planner::Point2>> points(pathNum);
+  float x, y, z;
+  int pathID, groupID;
+  for (int i = 0; i < pointNum; i++) {
+    if (fscanf(filePtr, "%f %f %f %d %d", &x, &y, &z, &pathID, &groupID) != 5 || pathID < 0 || pathID >= pathNum) {
+      printf ("\nError reading input files, exit.\n\n");
+      exit(1);
+    }
+    points[pathID].push_back({x, y});
+  }
+  fclose(filePtr);
+  for (int i = 0; i < pathNum; i++) {
+    if (points[i].size() < 2) {
+      printf ("\nIncomplete path library, exit.\n\n");
+      exit(1);
+    }
+  }
+  footprintPlanner.library.load(points, 1.0);
+}
+
+// Horizontal position of base_link in the yaw aligned vehicle frame. The state
+// is the LiDAR pose: on a slope the LiDAR leans away from the body centre
+// (0.93 m high, 10 deg: 0.16 m), which has to be removed from clearances.
+void bodyCenterOffset(float &x, float &y)
+{
+  x = -sensorOffsetZ * cos(vehicleRoll) * sin(vehiclePitch);
+  y = sensorOffsetZ * sin(vehicleRoll);
+}
+
+// Obstacles for the footprint checker, relative to the body centre. Uses every
+// point above the obstacle threshold, not the 0.2 m voxel centroids.
+std::vector<local_planner::Point2> footprintObstacles()
+{
+  float offX, offY;
+  bodyCenterOffset(offX, offY);
+  const float c = cos(vehicleYaw), s = sin(vehicleYaw);
+  std::vector<local_planner::Point2> obstacles;
+  const auto add = [&](float mapX, float mapY) {
+    const float dx = mapX - vehicleX, dy = mapY - vehicleY;
+    obstacles.push_back({dx * c + dy * s - offX, -dx * s + dy * c - offY});
+  };
+  std::vector<local_planner::ObstaclePoint> seen;
+  if (useTerrainAnalysis) {
+    for (const auto& p : terrainCloudCrop->points) {
+      if (p.intensity > obstacleHeightThre) {
+        add(p.x, p.y);
+        seen.push_back({p.x, p.y, p.intensity});
+      }
+    }
+  } else {
+    for (const auto& p : plannerCloud->points) {
+      if (p.z - vehicleZ > minRelZ && p.z - vehicleZ < maxRelZ) add(p.x, p.y);
+    }
+  }
+  if (useObstacleMemory && useTerrainAnalysis) {
+    const double cx = vehicleX + c * offX - s * offY, cy = vehicleY + s * offX + c * offY;
+    obstacleMemory.update(seen, cx, cy, vehicleYaw, terrainCloudTime);
+    obstacleMemory.hidden(cx, cy, [&](float x, float y, float) { add(x, y); });
+  }
+  local_planner::dropSparse(obstacles, minObstaclePoints);
+  // Nothing can stand where the robot is: returns inside the body are not obstacles.
+  const local_planner::Sample here = local_planner::makeSample({0, 0, 0});
+  obstacles.erase(std::remove_if(obstacles.begin(), obstacles.end(), [&](const local_planner::Point2& o) {
+    return local_planner::pointInFootprint(o, here, footprintPlanner.footprint, 0);
+  }), obstacles.end());
+  for (const auto& p : boundaryCloud->points) add(p.x, p.y);
+  for (const auto& p : addedObstacles->points) add(p.x, p.y);
+  return obstacles;
+}
+
+visualization_msgs::Marker footprintMarker(const char* ns, int type, float r, float g, float b, float width)
+{
+  visualization_msgs::Marker m;
+  m.header.frame_id = "vehicle";
+  m.header.stamp = ros::Time().fromSec(odomTime);
+  m.ns = ns;
+  m.type = type;
+  m.action = visualization_msgs::Marker::ADD;
+  m.pose.orientation.w = 1.0;
+  m.scale.x = m.scale.y = width;
+  m.color.r = r; m.color.g = g; m.color.b = b; m.color.a = 1.0;
+  m.lifetime = ros::Duration(1.0);
+  return m;
+}
+
+// Outline as line segments, so many poses fit into one marker.
+void addOutline(visualization_msgs::Marker& m, const local_planner::Pose2& pose, double margin)
+{
+  const local_planner::Footprint& f = footprintPlanner.footprint;
+  float offX, offY;
+  bodyCenterOffset(offX, offY);
+  const double lx[4] = {f.front + margin, f.front + margin, -f.rear - margin, -f.rear - margin};
+  const double ly[4] = {f.left + margin, -f.right - margin, -f.right - margin, f.left + margin};
+  for (int i = 0; i < 4; i++) {
+    for (int k : {i, (i + 1) % 4}) {
+      geometry_msgs::Point p;
+      p.x = pose.x + cos(pose.yaw) * lx[k] - sin(pose.yaw) * ly[k] + offX;
+      p.y = pose.y + sin(pose.yaw) * lx[k] + cos(pose.yaw) * ly[k] + offY;
+      p.z = -sensorHeight + 0.05;
+      m.points.push_back(p);
+    }
+  }
+}
+
 int main(int argc, char** argv)
 {
   ros::init(argc, argv, "localPlanner");
@@ -535,6 +693,76 @@ int main(int argc, char** argv)
   nhPrivate.getParam("goalClearRange", goalClearRange);
   nhPrivate.getParam("goalX", goalX);
   nhPrivate.getParam("goalY", goalY);
+  nhPrivate.getParam("useFootprintCollisionCheck", useFootprintCollision);
+  nhPrivate.getParam("footprintSafetyMargin", footprintSafetyMargin);
+  nhPrivate.getParam("footprintSampleStep", footprintSampleStep);
+  nhPrivate.getParam("footprintCenterX", footprintCenterX);
+  nhPrivate.getParam("footprintCenterY", footprintCenterY);
+  nhPrivate.getParam("footprintRolloutMargin", footprintRolloutMargin);
+  nhPrivate.getParam("sensorOffsetZ", sensorOffsetZ);
+  nhPrivate.getParam("sensorHeight", sensorHeight);
+  nhPrivate.getParam("useClearanceCost", useClearanceCost);
+  nhPrivate.getParam("clearanceWeight", clearanceWeight);
+  nhPrivate.getParam("preferredClearance", preferredClearance);
+  nhPrivate.getParam("terrainTimeout", terrainTimeout);
+  nhPrivate.getParam("odomTimeout", odomTimeout);
+  nhPrivate.getParam("useObstacleMemory", useObstacleMemory);
+  nhPrivate.getParam("obstacleMemoryRange", obstacleMemoryRange);
+  nhPrivate.getParam("obstacleMemoryClearTime", obstacleMemoryClearTime);
+  nhPrivate.getParam("obstacleMemoryMaxTime", obstacleMemoryMaxTime);
+  nhPrivate.getParam("minObstaclePoints", minObstaclePoints);
+  nhPrivate.getParam("lidarMinRange", lidarMinRange);
+  nhPrivate.getParam("publishFootprintMarkers", publishFootprintMarkers);
+
+  if (useFootprintCollision) {
+    if (!(vehicleLength > 0) || !(vehicleWidth > 0) || !(footprintSafetyMargin >= 0) || !(footprintRolloutMargin >= 0) ||
+        !(footprintSampleStep >= 0.01 && footprintSampleStep <= 0.2) || !(preferredClearance >= 0) ||
+        !(clearanceWeight >= 0 && clearanceWeight <= 1) || !(terrainTimeout > 0) || !(odomTimeout > 0) ||
+        fabs(footprintCenterX) >= vehicleLength / 2 || fabs(footprintCenterY) >= vehicleWidth / 2) {
+      ROS_FATAL("Invalid footprint collision parameters.");
+      return 1;
+    }
+    if (useClearanceCost && preferredClearance <= footprintSafetyMargin) {
+      ROS_WARN("preferredClearance <= footprintSafetyMargin: the clearance cost has no effect.");
+    }
+    if (useCost) {
+      ROS_WARN("useCost is on: points below obstacleHeightThre only add cost, they are not hard obstacles.");
+    }
+    local_planner::Footprint& f = footprintPlanner.footprint;
+    f.front = vehicleLength / 2 + footprintCenterX;
+    f.rear = vehicleLength / 2 - footprintCenterX;
+    f.left = vehicleWidth / 2 + footprintCenterY;
+    f.right = vehicleWidth / 2 - footprintCenterY;
+    f.margin = footprintSafetyMargin;
+    footprintPlanner.step = footprintSampleStep;
+    footprintPlanner.two_way = twoWayDrive;
+    footprintPlanner.use_clearance = useClearanceCost;
+    footprintPlanner.clearance_weight = clearanceWeight;
+    footprintPlanner.preferred_clearance = preferredClearance;
+    footprintPlanner.rollout_margin = min(footprintRolloutMargin, footprintSafetyMargin);
+    local_planner::FollowerModel& m = footprintPlanner.follower;
+    nhPrivate.getParam("followerLookAheadDis", m.lookahead);
+    nhPrivate.getParam("followerYawRateGain", m.yaw_gain);
+    nhPrivate.getParam("followerMaxYawRate", m.max_yaw_rate);
+    nhPrivate.getParam("followerMaxAccel", m.max_accel);
+    nhPrivate.getParam("followerMaxYawAccel", m.max_yaw_accel);
+    nhPrivate.getParam("followerDirDiffThre", m.drive_angle);
+    nhPrivate.getParam("followerStopDisThre", m.stop_distance);
+    nhPrivate.getParam("followerSlowDwnDisThre", m.slow_distance);
+    obstacleMemory.range = obstacleMemoryRange;
+    obstacleMemory.clear_time = obstacleMemoryClearTime;
+    obstacleMemory.max_hidden = obstacleMemoryMaxTime;
+    obstacleMemory.body = f;
+    obstacleMemory.view.min_range = lidarMinRange;
+    obstacleMemory.view.x = sensorOffsetX;
+    obstacleMemory.view.y = sensorOffsetY;
+    obstacleMemory.view.z = sensorOffsetZ;
+    obstacleMemory.view.base_height = sensorHeight - sensorOffsetZ;
+    ROS_INFO("Footprint check ON: body front %.2f rear %.2f left %.2f right %.2f m, margin %.2f m, step %.2f m.",
+             f.front, f.rear, f.left, f.right, f.margin, footprintSampleStep);
+  } else {
+    ROS_WARN("Footprint check OFF: original CMU check with a %.2f m radius times pathScale.", searchRadius);
+  }
 
   ros::Subscriber subOdometry = nh.subscribe<nav_msgs::Odometry>
                                 ("/state_estimation", 5, odometryHandler);
@@ -557,8 +785,21 @@ int main(int argc, char** argv)
 
   ros::Subscriber subCheckObstacle = nh.subscribe<std_msgs::Bool> ("/check_obstacle", 5, checkObstacleHandler);
 
+  ros::Subscriber subClearing = nh.subscribe<std_msgs::Float32> ("/map_clearing", 5, clearingHandler);
+
   ros::Publisher pubPath = nh.advertise<nav_msgs::Path> ("/path", 5);
   nav_msgs::Path path;
+
+  ros::Publisher pubFootprint = nh.advertise<visualization_msgs::Marker> ("/local_planner/robot_footprint", 2);
+  ros::Publisher pubSafety = nh.advertise<visualization_msgs::Marker> ("/local_planner/safety_footprint", 2);
+  ros::Publisher pubSwept = nh.advertise<visualization_msgs::Marker> ("/local_planner/selected_swept_footprint", 2);
+  ros::Publisher pubCollision = nh.advertise<visualization_msgs::Marker> ("/local_planner/collision_points", 2);
+  ros::Publisher pubStatus = nh.advertise<std_msgs::String> ("/local_planner/status", 5);
+  double computeSum = 0, computeMax = 0;
+  int computeNum = 0;
+  ros::WallTime statTime = ros::WallTime::now(), markerTime;
+  double staleStopTime = 0;
+  double startTime = 0;
 
   #if PLOTPATHSET == 1
   ros::Publisher pubFreePaths = nh.advertise<sensor_msgs::PointCloud2> ("/free_paths", 2);
@@ -599,6 +840,7 @@ int main(int argc, char** argv)
   #endif
   readPathList();
   readCorrespondences();
+  if (useFootprintCollision) readFootprintLibrary();
 
   printf ("\nInitialization complete.\n\n");
 
@@ -607,7 +849,37 @@ int main(int argc, char** argv)
   while (status) {
     ros::spinOnce();
 
+    // Without fresh obstacles or pose no path can be called safe: publish a stop
+    // path instead of leaving the last one active.
+    bool dataStale = false;
+    if (useFootprintCollision) {
+      const double now = ros::Time::now().toSec();
+      if (startTime == 0 || now < startTime) startTime = now;
+      const bool terrainStale = fabs(now - terrainCloudTime) > terrainTimeout;
+      const bool odomStale = fabs(now - odomTime) > odomTimeout;
+      dataStale = terrainStale || odomStale;
+      if (dataStale) {
+        newLaserCloud = false;
+        newTerrainCloud = false;
+        if (fabs(now - staleStopTime) >= 0.1) {
+          staleStopTime = now;
+          path.poses.assign(1, geometry_msgs::PoseStamped());
+          path.header.stamp = ros::Time().fromSec(now);
+          path.header.frame_id = "vehicle";
+          pubPath.publish(path);
+          std_msgs::String status;
+          status.data = terrainStale ? "state=STOP_STALE_TERRAIN" : "state=STOP_STALE_ODOM";
+          pubStatus.publish(status);
+          if (now - startTime > 5.0) {
+            ROS_WARN_THROTTLE(2.0, "localPlanner stop: %s data is stale (terrain %.2f s, odometry %.2f s).",
+                              terrainStale ? "terrain" : "odometry", now - terrainCloudTime, now - odomTime);
+          }
+        }
+      }
+    }
+
     if (newLaserCloud || newTerrainCloud) {
+      const ros::WallTime computeStart = ros::WallTime::now();
       if (newLaserCloud) {
         newLaserCloud = false;
 
@@ -702,10 +974,65 @@ int main(int argc, char** argv)
         }
       }
 
+      bool footprintActive = useFootprintCollision && checkObstacle;
+      if (useFootprintCollision) {
+        if (!checkObstacle) {
+          ROS_ERROR_THROTTLE(2.0, "Obstacle checking was switched off by the operator: footprint check is bypassed.");
+        }
+        // Keeps the memory up to date during an override as well.
+        footprintPlanner.setObstacles(footprintObstacles(), max(pathScale, minPathScale));
+        footprintPlanner.follower.max_speed = maxSpeed * joySpeed;
+      }
+
+      // The CMU prefilter must not reject paths for points dropped above.
+      std::vector<char> strayPoint(plannerCloudCrop->points.size(), 0);
+      if (footprintActive) {
+        float offX, offY;
+        bodyCenterOffset(offX, offY);
+        for (size_t i = 0; i < strayPoint.size(); i++) {
+          const auto& p = plannerCloudCrop->points[i];
+          strayPoint[i] = p.intensity > obstacleHeightThre && (footprintPlanner.field().empty() ||
+                          footprintPlanner.field().distance(p.x - offX, p.y - offY) > 0.2);
+        }
+      }
+
+      std::vector<local_planner::Pose2> footprintResultPath;
       bool pathFound = false;
       float defPathScale = pathScale;
       if (pathScaleBySpeed) pathScale = defPathScale * joySpeed;
       if (pathScale < minPathScale) pathScale = minPathScale;
+
+      // Original CMU rules, shared by both checkers.
+      const auto directionAllowed = [&](int rotDir) {
+        float angDiff = fabs(joyDir - (10.0 * rotDir - 180.0));
+        if (angDiff > 180.0) {
+          angDiff = 360.0 - angDiff;
+        }
+        return !((angDiff > dirThre && !dirToVehicle) || (fabs(10.0 * rotDir - 180.0) > dirThre && fabs(joyDir) <= 90.0 && dirToVehicle) ||
+                 ((10.0 * rotDir > dirThre && 360.0 - 10.0 * rotDir > dirThre) && fabs(joyDir) > 90.0 && dirToVehicle));
+      };
+      const auto directionScore = [&](int rotDir, int pathID) {
+        float dirDiff = fabs(joyDir - endDirPathList[pathID] - (10.0 * rotDir - 180.0));
+        if (dirDiff > 360.0) {
+          dirDiff -= 360.0;
+        }
+        if (dirDiff > 180.0) {
+          dirDiff = 360.0 - dirDiff;
+        }
+
+        float rotDirW;
+        if (rotDir < 18) rotDirW = fabs(fabs(rotDir - 9) + 1);
+        else rotDirW = fabs(fabs(rotDir - 27) + 1);
+        return float((1 - sqrt(sqrt(dirWeight * dirDiff))) * rotDirW * rotDirW * rotDirW * rotDirW);
+      };
+      const auto heightScore = [&](int i) {
+        float penaltyScore = 1.0 - pathPenaltyList[i] / costHeightThre;
+        if (penaltyScore < costScore) penaltyScore = costScore;
+        return penaltyScore;
+      };
+      const auto pathScore = [&](int rotDir, int pathID) {
+        return double(directionScore(rotDir, pathID) * heightScore(pathNum * rotDir + pathID));
+      };
 
       while (pathScale >= minPathScale && pathRange >= minPathRange) {
         for (int i = 0; i < 36 * pathNum; i++) {
@@ -722,6 +1049,7 @@ int main(int argc, char** argv)
         float angOffset = atan2(vehicleWidth, vehicleLength) * 180.0 / PI;
         int plannerCloudCropSize = plannerCloudCrop->points.size();
         for (int i = 0; i < plannerCloudCropSize; i++) {
+          if (strayPoint[i]) continue;
           float x = plannerCloudCrop->points[i].x / pathScale;
           float y = plannerCloudCrop->points[i].y / pathScale;
           float h = plannerCloudCrop->points[i].intensity;
@@ -779,7 +1107,28 @@ int main(int argc, char** argv)
         if (minObsAngCW > 0) minObsAngCW = 0;
         if (minObsAngCCW < 0) minObsAngCCW = 0;
 
-        for (int i = 0; i < 36 * pathNum; i++) {
+        int selectedGroupID = -1;
+        local_planner::FootprintPlanner::Result footprintResult;
+        if (footprintActive) {
+          // Rotation is checked with the swept safety footprint instead.
+          minObsAngCW = -180.0;
+          minObsAngCCW = 180.0;
+          local_planner::FootprintPlanner::Query query;
+          query.scale = pathScale;
+          query.range = pathRange;
+          query.goal_distance = relativeGoalDis;
+          query.v = vehicleSpeedMeasured;
+          query.w = vehicleYawRateMeasured;
+          query.blocked = clearPathList;
+          query.blocked_limit = pointPerPathThre;
+          query.group_of = pathList;
+          query.direction_ok = directionAllowed;
+          query.score = pathScore;
+          footprintResult = footprintPlanner.plan(query, footprintValid);
+          if (footprintResult.group >= 0) selectedGroupID = groupNum * footprintResult.rotation + footprintResult.group;
+        }
+
+        for (int i = 0; i < 36 * pathNum && !footprintActive; i++) {
           int rotDir = int(i / pathNum);
           float angDiff = fabs(joyDir - (10.0 * rotDir - 180.0));
           if (angDiff > 180.0) {
@@ -791,21 +1140,8 @@ int main(int argc, char** argv)
           }
 
           if (clearPathList[i] < pointPerPathThre) {
-            float penaltyScore = 1.0 - pathPenaltyList[i] / costHeightThre;
-            if (penaltyScore < costScore) penaltyScore = costScore;
-
-            float dirDiff = fabs(joyDir - endDirPathList[i % pathNum] - (10.0 * rotDir - 180.0));
-            if (dirDiff > 360.0) {
-              dirDiff -= 360.0;
-            }
-            if (dirDiff > 180.0) {
-              dirDiff = 360.0 - dirDiff;
-            }
-
-            float rotDirW;
-            if (rotDir < 18) rotDirW = fabs(fabs(rotDir - 9) + 1);
-            else rotDirW = fabs(fabs(rotDir - 27) + 1);
-            float score = (1 - sqrt(sqrt(dirWeight * dirDiff))) * rotDirW * rotDirW * rotDirW * rotDirW * penaltyScore;
+            float penaltyScore = heightScore(i);
+            float score = directionScore(rotDir, i % pathNum) * penaltyScore;
             if (score > 0) {
               clearPathPerGroupScore[groupNum * rotDir + pathList[i % pathNum]] += score;
             }
@@ -813,8 +1149,7 @@ int main(int argc, char** argv)
         }
 
         float maxScore = 0;
-        int selectedGroupID = -1;
-        for (int i = 0; i < 36 * groupNum; i++) {
+        for (int i = 0; i < 36 * groupNum && !footprintActive; i++) {
           int rotDir = int(i / groupNum);
           float rotAng = (10.0 * rotDir - 180.0) * PI / 180;
           float rotDeg = 10.0 * rotDir;
@@ -849,6 +1184,17 @@ int main(int argc, char** argv)
             }
           }
 
+          if (footprintActive) {
+            // Publish exactly the poses that passed the final check.
+            footprintResultPath = footprintResult.path;
+            path.poses.resize(footprintResult.path.size());
+            for (size_t i = 0; i < footprintResult.path.size(); i++) {
+              path.poses[i].pose.position.x = footprintResult.path[i].x;
+              path.poses[i].pose.position.y = footprintResult.path[i].y;
+              path.poses[i].pose.position.z = 0;
+            }
+          }
+
           path.header.stamp = ros::Time().fromSec(odomTime);
           path.header.frame_id = "vehicle";
           pubPath.publish(path);
@@ -871,7 +1217,7 @@ int main(int argc, char** argv)
               continue;
             }
 
-            if (clearPathList[i] < pointPerPathThre) {
+            if (clearPathList[i] < pointPerPathThre && (!footprintActive || footprintValid[i])) {
               int freePathLength = paths[i % pathNum]->points.size();
               for (int j = 0; j < freePathLength; j++) {
                 point = paths[i % pathNum]->points[j];
@@ -933,6 +1279,66 @@ int main(int argc, char** argv)
         freePaths2.header.frame_id = "vehicle";
         pubFreePaths.publish(freePaths2);
         #endif
+      }
+
+      if (useFootprintCollision) {
+        const double computeTime = (ros::WallTime::now() - computeStart).toSec() * 1000.0;
+        computeSum += computeTime;
+        computeMax = max(computeMax, computeTime);
+        computeNum++;
+        const local_planner::FootprintPlanner::Stats& stats = footprintPlanner.stats;
+        const bool poseSafe = footprintPlanner.currentPoseSafe();
+        const char* state = !footprintActive ? "CHECK_OFF_BY_OPERATOR" : pathFound ? "SAFE" :
+                            poseSafe ? "STOP_NO_SAFE_PATH" : "STOP_OBSTACLE_INSIDE_MARGIN";
+        char text[400];
+        snprintf(text, sizeof(text), "state=%s candidates=%d prefilter_rejected=%d footprint_rejected=%d valid=%d "
+                 "groups_rejected=%d clearance=%.2f memory=%d compute_ms=%.1f", state, stats.candidates,
+                 stats.prefilter_rejected, stats.footprint_rejected, stats.valid, stats.groups_rejected,
+                 stats.clearance, int(obstacleMemory.size()), computeTime);
+        std_msgs::String status;
+        status.data = text;
+        pubStatus.publish(status);
+        const double window = (ros::WallTime::now() - statTime).toSec();
+        if (window > 5.0) {
+          ROS_INFO("localPlanner %.1f Hz, compute mean %.1f max %.1f ms, %s", computeNum / window,
+                   computeSum / computeNum, computeMax, text);
+          statTime = ros::WallTime::now();
+          computeSum = computeMax = 0;
+          computeNum = 0;
+        }
+
+        if (publishFootprintMarkers && (ros::WallTime::now() - markerTime).toSec() > 0.19) {
+          markerTime = ros::WallTime::now();
+          const bool safe = pathFound && footprintActive;
+          visualization_msgs::Marker body = footprintMarker("robot", visualization_msgs::Marker::LINE_LIST, 0.2, 0.6, 1.0, 0.04);
+          addOutline(body, {0, 0, 0}, 0);
+          pubFootprint.publish(body);
+          visualization_msgs::Marker safety = footprintMarker("safety", visualization_msgs::Marker::LINE_LIST, safe ? 0 : 1, safe ? 1 : 0, 0, 0.04);
+          addOutline(safety, {0, 0, 0}, footprintSafetyMargin);
+          if (footprintSafetyMargin > 0) pubSafety.publish(safety);
+          visualization_msgs::Marker swept = footprintMarker("swept", visualization_msgs::Marker::LINE_LIST, 0.2, 0.9, 0.4, 0.02);
+          if (safe && footprintResultPath.size() > 0) {
+            for (size_t i = 0; i < footprintResultPath.size(); i += 20) addOutline(swept, footprintResultPath[i], footprintSafetyMargin);
+            addOutline(swept, footprintResultPath.back(), footprintSafetyMargin);
+          } else {
+            swept.action = visualization_msgs::Marker::DELETE;
+          }
+          pubSwept.publish(swept);
+          visualization_msgs::Marker hits = footprintMarker("collision", visualization_msgs::Marker::POINTS, 1.0, 0.1, 0.1, 0.08);
+          if (pubCollision.getNumSubscribers() > 0) {
+            float offX, offY;
+            bodyCenterOffset(offX, offY);
+            for (const auto& o : footprintPlanner.collisionPoints(1000)) {
+              geometry_msgs::Point p;
+              p.x = o.x + offX;
+              p.y = o.y + offY;
+              p.z = -sensorHeight + 0.2;
+              hits.points.push_back(p);
+            }
+          }
+          if (hits.points.empty()) hits.action = visualization_msgs::Marker::DELETE;
+          pubCollision.publish(hits);
+        }
       }
 
       /*sensor_msgs::PointCloud2 plannerCloud2;
