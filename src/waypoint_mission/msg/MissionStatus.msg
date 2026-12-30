@@ -20,6 +20,7 @@ string map_id
 bool motion_allowed              # what the last run permission said
 uint32 current_waypoint          # index from 0, equals the number of waypoints reached
 geometry_msgs/Point[] waypoints  # in driving order
+bool[] via                       # same length: waypoint only leads around a wall
 float64 distance_to_waypoint     # m to the current waypoint, -1: unknown
 bool robot_position_valid
 geometry_msgs/Point robot_position  # control centre (base_link), z on the ground

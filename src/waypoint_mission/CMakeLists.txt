@@ -19,7 +19,10 @@ add_message_files(FILES
   MissionStatus.msg
   MotionGateState.msg
 )
-add_service_files(FILES MissionCommand.srv)
+add_service_files(FILES
+  MissionCommand.srv
+  PlanRoute.srv
+)
 generate_messages(DEPENDENCIES geometry_msgs std_msgs)
 
 catkin_package(
@@ -33,7 +36,11 @@ add_executable(waypointMissionManager src/waypointMissionManager.cpp)
 add_dependencies(waypointMissionManager ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(waypointMissionManager ${catkin_LIBRARIES})
 
-install(TARGETS waypointMissionManager
+add_executable(routePlanner src/routePlanner.cpp)
+add_dependencies(routePlanner ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(routePlanner ${catkin_LIBRARIES})
+
+install(TARGETS waypointMissionManager routePlanner
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 install(DIRECTORY include/${PROJECT_NAME}/
@@ -45,4 +52,5 @@ catkin_install_python(PROGRAMS scripts/mission_command.py
 
 if(CATKIN_ENABLE_TESTING)
   catkin_add_gtest(mission_core_test test/mission_core_test.cpp)
+  catkin_add_gtest(route_core_test test/route_core_test.cpp)
 endif()

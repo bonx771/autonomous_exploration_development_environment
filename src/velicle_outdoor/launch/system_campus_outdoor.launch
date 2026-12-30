@@ -185,6 +185,19 @@
   <arg name="run_saved_map_visualization" default="true"/>
   <arg name="overall_map_file"
        default="$(find velicle_outdoor)/maps/pointcloud.ply"/>
+  <!-- Bản đồ 2D đi được, tạo từ PLY ở trên: trắng = đi được, đen = vật cản,
+       xám = chưa quét. Sửa bằng GIMP được, không đổi kích thước ảnh.
+       Waypoint khuất sau tường: routePlanner tìm đường trên bản đồ này và thêm
+       waypoint trung gian ở các góc cua. run_map_2D=false: không có bản đồ và
+       không tìm đường, xe đi thẳng tới từng waypoint như trước.
+       route_min_clearance: khoảng cách tối thiểu (m) từ tâm xe tới tường và vùng
+         chưa quét, không đặt dưới 0.75 (nửa bề ngang xe là 0.7).
+       route_preferred_clearance: khoảng cách ưu tiên (m) khi đủ chỗ. -->
+  <arg name="run_map_2D" default="true"/>
+  <arg name="map_2D_file"
+       default="$(find velicle_outdoor)/maps/map_2D/map_2D.yaml"/>
+  <arg name="route_min_clearance" default="1.0"/>
+  <arg name="route_preferred_clearance" default="3.0"/>
   <arg name="check_terrain_conn" default="false"/>
 
   <param name="/use_sim_time" value="$(arg use_sim_time)"/>
@@ -581,6 +594,36 @@
     <param name="overallMapDisplayInterval" value="2"/>
     <param name="exploredAreaDisplayInterval" value="1"/>
   </node>
+
+  <!-- Bản đồ 2D cho toàn khu. Mặt đất nằm dưới gốc của map, nên bản đồ được đặt
+       trong frame map_2D ở độ cao mặt đất tại điểm xuất phát; x, y trùng map. -->
+  <group if="$(arg run_map_2D)">
+    <node pkg="tf2_ros"
+          type="static_transform_publisher"
+          name="map_to_map_2D"
+          args="$(eval '0 0 %.3f 0 0 0 %s map_2D' % (float(arg('map_to_odom_z')) - float(arg('base_height_above_ground')), arg('map_frame')))"/>
+    <node pkg="map_server"
+          type="map_server"
+          name="map_2D_server"
+          args="$(arg map_2D_file)"
+          output="screen">
+      <remap from="map" to="/map_2D"/>
+      <param name="frame_id" value="map_2D"/>
+    </node>
+    <!-- Chỉ tính đường khi được hỏi, không phát lệnh nào cho xe. -->
+    <node pkg="waypoint_mission"
+          type="routePlanner"
+          name="routePlanner"
+          output="screen"
+          respawn="true"
+          respawn_delay="2">
+      <param name="map_topic" value="/map_2D"/>
+      <param name="frame_id" value="$(arg map_frame)"/>
+      <param name="min_clearance" value="$(arg route_min_clearance)"/>
+      <param name="preferred_clearance"
+             value="$(arg route_preferred_clearance)"/>
+    </node>
+  </group>
 
   <node if="$(arg run_rviz)"
         pkg="rviz"

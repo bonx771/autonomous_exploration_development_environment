@@ -3,26 +3,71 @@
 
 Follows /cmd_vel and publishes what the EKF, the IMU and the LiDAR driver
 publish on the robot. The world is a ground plane, optionally followed by a
-slope, with boxes standing on it. All coordinates are in the odom frame.
+slope, with boxes standing on it, or with the walls of the 2D campus map. All
+coordinates are in the odom frame unless they say map.
 """
+import math
+import os
 import sys
 import threading
 
 import numpy as np
 import rospy
 import tf2_ros
+import yaml
 from geometry_msgs.msg import Pose2D, TransformStamped, Twist
 from nav_msgs.msg import Odometry
+from PIL import Image
 from sensor_msgs.msg import Imu, PointCloud2, PointField
 from std_msgs.msg import String
 from tf.transformations import euler_matrix, quaternion_from_euler
 
 LIDAR_Z = 0.93
 BASE_HEIGHT = 0.30
+WALL_HEIGHT = 2.5
 MAX_ACCEL, MAX_YAW_ACCEL = 3.0, 6.0   # of the wheel controller
+# map -> odom of system_campus_outdoor.launch
+MAP_X, MAP_Y, MAP_YAW = 0.022, -0.030, 2 * math.atan2(0.918791, 0.394744)
+
+
+def to_map(x, y):
+    c, s = math.cos(MAP_YAW), math.sin(MAP_YAW)
+    return MAP_X + c * x - s * y, MAP_Y + s * x + c * y
+
+
+def to_odom(x, y):
+    c, s = math.cos(MAP_YAW), math.sin(MAP_YAW)
+    return c * (x - MAP_X) + s * (y - MAP_Y), -s * (x - MAP_X) + c * (y - MAP_Y)
+
+
+class Walls:
+    """Black cells of the 2D map that the outdoor launch loads."""
+    def __init__(self):
+        folder = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "maps", "map_2D")
+        with open(os.path.join(folder, "map_2D.yaml")) as stream:
+            info = yaml.safe_load(stream)
+        self.cell, self.origin = info["resolution"], info["origin"][:2]
+        self.grid = np.array(Image.open(os.path.join(folder, info["image"])).convert("L"))[::-1] < 50
+        rows, columns = np.nonzero(self.grid)
+        self.x = self.origin[0] + (columns + 0.5) * self.cell   # map frame
+        self.y = self.origin[1] + (rows + 0.5) * self.cell
+
+    def hit(self, x, y):
+        """Whether points of the map frame lie in a wall."""
+        c = np.floor((np.asarray(x) - self.origin[0]) / self.cell).astype(int)
+        r = np.floor((np.asarray(y) - self.origin[1]) / self.cell).astype(int)
+        inside = (c >= 0) & (r >= 0) & (c < self.grid.shape[1]) & (r < self.grid.shape[0])
+        return inside & self.grid[np.where(inside, r, 0), np.where(inside, c, 0)]
+
 
 # slope_x: where the slope starts, slope: its gradient, boxes: x, y, half size, height
+# start: x, y, yaw in the map frame, for worlds with walls
+CORNER = dict(slope_x=100.0, slope=0.0, boxes=[], start=(28.0, -1.0, 0.0))
 WORLDS = {
+    "route": CORNER,
+    # Something stands right on the corner of the route, too big to get within 1 m of
+    # the via point.
+    "route_blocked": dict(CORNER, boxes=[to_odom(34.9, 2.1) + (0.6, 1.5)]),
     "flow": dict(slope_x=100.0, slope=0.0, boxes=[]),
     "safety": dict(slope_x=100.0, slope=0.0, boxes=[]),
     "obstacle": dict(slope_x=100.0, slope=0.0, boxes=[(3.5, 0.15, 0.3, 0.8)]),
@@ -35,11 +80,15 @@ class FakeWarthog:
         self.world = world
         self.lock = threading.Lock()
         self.x = self.y = self.yaw = self.v = self.w = 0.0
+        self.walls = None
+        if "start" in world:
+            self.walls = Walls()
+            (self.x, self.y), self.yaw = to_odom(*world["start"][:2]), world["start"][2] - MAP_YAW
         self.command = (0.0, 0.0)
         self.command_time = rospy.Time(0)
         self.muted = ""
         elevation = np.radians(np.concatenate([np.linspace(-50, -16, 14), np.linspace(-14, 12, 18)]))
-        azimuth = np.radians(np.arange(0, 360, 0.6))
+        self.azimuth = azimuth = np.radians(np.arange(0, 360, 0.6))
         e, a = [g.ravel() for g in np.meshgrid(elevation, azimuth, indexing="ij")]
         self.rays = np.stack([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)], axis=1)
         self.random = np.random.RandomState(1)
@@ -145,6 +194,15 @@ class FakeWarthog:
                 t1, t2 = (low - origin) / d, (high - origin) / d
                 near, far = np.minimum(t1, t2).max(axis=1), np.maximum(t1, t2).min(axis=1)
                 best = np.where((near > 0) & (near <= far), np.minimum(best, near), best)
+        if self.walls:   # flat worlds only
+            reach = np.arange(0.4, 30.0, 0.1)
+            a = (self.azimuth + yaw)[:, None]
+            hit = self.walls.hit(*to_map(x + reach * np.cos(a), y + reach * np.sin(a)))
+            distance = np.where(hit.any(axis=1), reach[hit.argmax(axis=1)], np.inf)
+            t = np.tile(distance, len(d) // len(distance)) / np.hypot(d[:, 0], d[:, 1])
+            with np.errstate(invalid="ignore"):
+                top = origin[2] + t * d[:, 2]
+                best = np.where((top > 0) & (top < WALL_HEIGHT), np.minimum(best, t), best)
         keep = (best > 1.2) & (best < 30.0)
         points = self.rays[keep] * (best[keep] + self.random.normal(0, 0.01, keep.sum()))[:, None]
         cloud = PointCloud2()

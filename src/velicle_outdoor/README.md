@@ -167,6 +167,11 @@ như bình thường. Có thể dùng file khác bằng
 `overall_map_file:=/DUONG_DAN/map_khac.ply`, hoặc tắt publisher bằng
 `run_saved_map_visualization:=false`.
 
+Bản đồ 2D đi được `maps/map_2D/map_2D.yaml` (tạo từ PLY trên, ô 0,2 m) được phát
+lên `/map_2D` và hiện trong RViz ở mục `GlobalMap2D`. `routePlanner` dùng nó để thêm
+waypoint trung gian ở các góc tường, xem `waypoint_mission/README.md`. Tắt bằng `run_map_2D:=false`,
+dùng file khác bằng `map_2D_file:=/DUONG_DAN/map_khac.yaml`.
+
 File A-LOAM nằm trong frame `camera_init`, còn phiên chạy thật này lấy `map`
 bằng `odom` tại thời điểm khởi động. Hai frame chỉ trùng nếu robot bắt đầu đúng
 pose gốc của phiên quét. Muốn tự định vị lại ở vị trí bất kỳ trên PLY cần thêm

@@ -9,6 +9,7 @@
 
 #include <rviz/visualization_manager.h>
 #include <rviz/window_manager_interface.h>
+#include <waypoint_mission/mission_markers.h>
 
 namespace waypoint_rviz_plugin
 {
@@ -74,14 +75,17 @@ void MissionPanel::refresh()
   const MissionStatus& status = client_->status();
   const bool alive = client_->managerAlive();
   const bool active = client_->missionActive();
-  const auto& draft = client_->draft();
+  const auto& draft = client_->route();
+  const std::vector<std::string> names = waypoint_mission::waypointNames(status.via);
+  const std::vector<std::string> draft_names = waypoint_mission::waypointNames(client_->routeVia());
 
   const bool bad = !alive || status.state == MissionStatus::FAULT;
   state_->setText("State: " + (alive ? QString::fromStdString(status.state_name) : QString("mission manager offline")));
   state_->setStyleSheet(bad ? "font-weight: bold; color: red" : "font-weight: bold");
   QString progress = QString("Progress: %1/%2").arg(status.current_waypoint).arg(status.waypoints.size());
-  if (alive && active && status.distance_to_waypoint >= 0)
-    progress += QString(", %1 m to WP%2").arg(status.distance_to_waypoint, 0, 'f', 1).arg(status.current_waypoint + 1);
+  if (alive && active && status.distance_to_waypoint >= 0 && status.current_waypoint < names.size())
+    progress += QString(", %1 m to %2").arg(status.distance_to_waypoint, 0, 'f', 1)
+                    .arg(QString::fromStdString(names[status.current_waypoint]));
   progress_->setText(progress);
   message_->setText(QString::fromStdString(status.message));
   notice_->setText(client_->notice());
@@ -101,10 +105,10 @@ void MissionPanel::refresh()
     const size_t i = static_cast<size_t>(row);
     const bool is_draft = i >= mission_rows;
     const geometry_msgs::Point& p = is_draft ? draft[i - mission_rows] : status.waypoints[i];
-    setCell(row, 0, QString::number(is_draft ? i - mission_rows + 1 : i + 1));
+    setCell(row, 0, QString::fromStdString(is_draft ? draft_names[i - mission_rows] : names[i]));
     setCell(row, 1, QString::number(p.x, 'f', 2));
     setCell(row, 2, QString::number(p.y, 'f', 2));
-    setCell(row, 3, is_draft ? "Draft"
+    setCell(row, 3, is_draft ? client_->routeVia()[i - mission_rows] ? "Around wall" : "Draft"
                     : i < status.current_waypoint ? "Completed"
                     : i > status.current_waypoint ? "Pending"
                     : status.state == MissionStatus::FAULT ? "Fault"

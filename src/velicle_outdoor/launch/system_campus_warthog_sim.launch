@@ -119,5 +119,7 @@
     <arg name="run_rviz" value="$(arg launch_rviz)"/>
     <arg name="run_saved_map_visualization" value="true"/>
     <arg name="overall_map_file" value="$(arg overall_map_file)"/>
+    <!-- Bản đồ 2D là của khu ngoài thực, không phải thế giới mô phỏng. -->
+    <arg name="run_map_2D" value="false"/>
   </include>
 </launch>

@@ -125,7 +125,11 @@ class WaypointMissionManager {
     command.frame_id = request.header.frame_id;
     command.map_id = request.map_id;
     for (const auto& p : request.waypoints) command.waypoints.push_back({p.x, p.y, p.z});
-    const waypoint_mission::Reply reply = core_.command(command, ros::Time::now().toSec());
+    waypoint_mission::Reply reply{false, "via and waypoints have different lengths"};
+    if (request.via.empty() || request.via.size() == request.waypoints.size()) {
+      for (size_t i = 0; i < request.via.size(); ++i) command.waypoints[i].via = request.via[i];
+      reply = core_.command(command, ros::Time::now().toSec());
+    }
     response.accepted = reply.accepted;
     response.message = reply.message;
     static const char* const names[] = {"?", "START", "PAUSE", "RESUME", "CANCEL"};
@@ -183,7 +187,10 @@ class WaypointMissionManager {
     status.map_id = config_.map_id;
     status.motion_allowed = core_.allowed();
     status.current_waypoint = core_.index();
-    for (const auto& w : core_.waypoints()) status.waypoints.push_back(toPoint(w));
+    for (const auto& w : core_.waypoints()) {
+      status.waypoints.push_back(toPoint(w));
+      status.via.push_back(w.via);
+    }
     status.robot_position_valid = core_.poseValid(now.toSec());
     status.robot_position = position_;
     status.distance_to_waypoint = status.robot_position_valid ? core_.distance() : -1.0;
@@ -210,9 +217,11 @@ class WaypointMissionManager {
     route.header.stamp = now;
     route.header.frame_id = config_.frame_id;
     std::vector<geometry_msgs::Point> points;
+    std::vector<uint8_t> via;
     std::vector<std_msgs::ColorRGBA> colors;
     for (size_t i = 0; i < core_.waypoints().size(); ++i) {
       points.push_back(toPoint(core_.waypoints()[i]));
+      via.push_back(core_.waypoints()[i].via);
       geometry_msgs::PoseStamped pose;
       pose.header = route.header;
       pose.pose.position = points.back();
@@ -224,8 +233,8 @@ class WaypointMissionManager {
                        : core_.active() ? waypoint_mission::activeColor() : waypoint_mission::pendingColor());
     }
     route_publisher_.publish(route);
-    marker_publisher_.publish(waypoint_mission::waypointMarkers("mission", config_.frame_id, points, colors, "",
-                                                                drawn_points_));
+    marker_publisher_.publish(waypoint_mission::waypointMarkers("mission", config_.frame_id, points, via, colors,
+                                                                points, "", drawn_points_));
     drawn_points_ = points.size();
   }
 

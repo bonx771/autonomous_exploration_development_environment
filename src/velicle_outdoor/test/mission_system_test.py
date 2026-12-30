@@ -5,6 +5,7 @@ import os
 import sys
 import unittest
 
+import numpy as np
 import rosnode
 import rospy
 from geometry_msgs.msg import Point, PointStamped, Pose2D, Twist
@@ -12,21 +13,14 @@ from sensor_msgs.msg import Joy
 from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool
 from waypoint_mission.msg import MissionRunPermission, MissionStatus
-from waypoint_mission.srv import MissionCommand, MissionCommandRequest
+from waypoint_mission.srv import MissionCommand, MissionCommandRequest, PlanRoute, PlanRouteRequest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.dont_write_bytecode = True   # keep the source tree clean
-from fake_warthog import WORLDS  # noqa: E402
+from fake_warthog import WORLDS, Walls, to_map, to_odom  # noqa: E402
 
 START, PAUSE, RESUME, CANCEL = (MissionCommandRequest.START, MissionCommandRequest.PAUSE,
                                 MissionCommandRequest.RESUME, MissionCommandRequest.CANCEL)
-# map -> odom of system_campus_outdoor.launch
-MAP_X, MAP_Y, MAP_YAW = 0.022, -0.030, 2 * math.atan2(0.918791, 0.394744)
-
-
-def to_map(x, y):
-    c, s = math.cos(MAP_YAW), math.sin(MAP_YAW)
-    return MAP_X + c * x - s * y, MAP_Y + s * x + c * y
 
 
 class MissionTest(unittest.TestCase):
@@ -71,10 +65,11 @@ class MissionTest(unittest.TestCase):
     def on_command(cls, command):
         cls.command = command
 
-    def send(self, command, mission_id, sequence, waypoints=(), frame="map", map_id="campus_warthog"):
+    def send(self, command, mission_id, sequence, waypoints=(), frame="map", map_id="campus_warthog", via=()):
         request = MissionCommandRequest(command=command, mission_id=mission_id, sequence=sequence, map_id=map_id)
         request.header.stamp, request.header.frame_id = rospy.Time.now(), frame
         request.waypoints = [Point(*to_map(x, y), 0.0) for x, y in waypoints]
+        request.via = via
         reply = self.service(request)
         rospy.loginfo("test: command %d '%s' -> %s %s", command, mission_id, reply.accepted, reply.message)
         return reply.accepted
@@ -258,7 +253,65 @@ class Obstacle(MissionTest):
         self.assert_position_is_base_link()
 
 
-SCENARIOS = {"flow": Flow, "safety": Safety, "obstacle": Obstacle, "slope": Obstacle}
+class Route(MissionTest):
+    """A waypoint right behind the building of the real 2D map, two corners away.
+    Without via points the robot stays in front of the wall."""
+    GOAL = (28.0, 25.0)   # map frame
+
+    @classmethod
+    def setUpClass(cls):
+        cls.walls = Walls()
+        cls.wall_x, cls.wall_y = to_odom(cls.walls.x, cls.walls.y)
+        super().setUpClass()
+
+    @classmethod
+    def on_truth(cls, pose):
+        super().on_truth(pose)
+        dx, dy = cls.wall_x - pose.x, cls.wall_y - pose.y
+        c, s = math.cos(pose.theta), math.sin(pose.theta)
+        lx, ly = np.abs(dx * c + dy * s) - 0.76, np.abs(-dx * s + dy * c) - 0.69
+        gap = np.hypot(np.maximum(lx, 0), np.maximum(ly, 0)).min() - 0.1   # half a cell
+        cls.gap = min(cls.gap, gap)
+
+    def plan(self, *goals):
+        request = PlanRouteRequest(start=self.status.robot_position, goals=[Point(x, y, 0) for x, y in goals])
+        request.header.frame_id = "map"
+        planner = rospy.ServiceProxy("/mission/plan_route", PlanRoute)
+        planner.wait_for_service(10)
+        return planner(request)
+
+    def crosses_wall(self, points):
+        return any(self.walls.hit(np.linspace(a[0], b[0], 400), np.linspace(a[1], b[1], 400)).any()
+                   for a, b in zip(points, points[1:]))
+
+    def test_corners(self):
+        here = (self.status.robot_position.x, self.status.robot_position.y)
+        self.assertTrue(self.crosses_wall([here, self.GOAL]), "the waypoint is not hidden")
+        refused = self.plan(self.GOAL, (15.0, 12.0))   # inside the building
+        self.assertFalse(refused.success)
+        self.assertEqual((1, 0), (refused.failed_goal, len(refused.waypoints)))
+
+        route = self.plan(self.GOAL)
+        self.assertTrue(route.success, route.message)
+        points = [(p.x, p.y) for p in route.waypoints]
+        self.assertFalse(self.crosses_wall([here] + points))
+        self.assertEqual(self.GOAL, points[-1])
+        self.assertEqual([True] * (len(points) - 1) + [False], list(route.via))
+        self.assertGreater(len(points), 2)
+        self.assert_still(1.0, "the route was only planned")
+
+        points = [to_odom(*p) for p in points]
+        self.assertFalse(self.send(START, "r0", 1, points, via=route.via[:-1]))
+        self.assertTrue(self.send(START, "r1", 1, points, via=route.via))
+        self.wait_state("COMPLETED", 90)
+        self.assertLess(math.hypot(self.truth.x - points[-1][0], self.truth.y - points[-1][1]), 1.1)
+        rospy.loginfo("test: route %s, smallest gap to walls and boxes %.2f m", points, self.gap)
+        self.assertGreater(self.gap, 0.0, "body touched something")
+        self.assertNotIn("FAULT", self.states)
+
+
+SCENARIOS = {"flow": Flow, "safety": Safety, "obstacle": Obstacle, "slope": Obstacle,
+             "route": Route, "route_blocked": Route}
 
 if __name__ == "__main__":
     import rostest

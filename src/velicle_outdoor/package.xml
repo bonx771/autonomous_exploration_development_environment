@@ -30,6 +30,7 @@
   <exec_depend>gazebo_plugins</exec_depend>
   <exec_depend>joint_state_publisher</exec_depend>
   <exec_depend>local_planner</exec_depend>
+  <exec_depend>map_server</exec_depend>
   <exec_depend>outdoor_waypoint_nav</exec_depend>
   <exec_depend>ps3joy</exec_depend>
   <exec_depend>robot_state_publisher</exec_depend>
@@ -48,6 +49,9 @@
   <exec_depend>warthog_gazebo</exec_depend>
   <exec_depend>xacro</exec_depend>
 
+  <test_depend>python3-numpy</test_depend>
+  <test_depend>python3-pil</test_depend>
+  <test_depend>python3-yaml</test_depend>
   <test_depend>rostest</test_depend>
 
   <export/>

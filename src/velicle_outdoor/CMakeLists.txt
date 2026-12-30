@@ -59,7 +59,7 @@ install(DIRECTORY config launch log maps rviz urdf world
 if(CATKIN_ENABLE_TESTING)
   find_package(rostest REQUIRED)
   # Real nodes against a simulated Warthog, on a private ROS master.
-  foreach(scenario flow safety obstacle slope)
+  foreach(scenario flow safety obstacle slope route route_blocked)
     add_rostest(test/mission_system.test ARGS scenario:=${scenario}
                 DEPENDENCIES cmdVelSafetyBridge outdoorSensorInterface)
   endforeach()

@@ -54,9 +54,10 @@ struct Rig {
     ASSERT_EQ(State::RUNNING, core.state());
     ASSERT_TRUE(core.allowed());
   }
-  void driveTo(double goal) {
-    while (std::fabs(goal - x) > 1e-6) {
-      x += std::max(-0.08, std::min(0.08, goal - x));
+  void driveTo(double goal) { drive(&x, goal); }
+  void drive(double* axis, double goal) {
+    while (std::fabs(goal - *axis) > 1e-6) {
+      *axis += std::max(-0.08, std::min(0.08, goal - *axis));
       step();
     }
   }
@@ -334,6 +335,39 @@ TEST(MissionCore, CloseWaypointsKeepPermission) {
   EXPECT_EQ(3u, r.core.index());
   r.step(10);
   EXPECT_FALSE(r.core.allowed()) << "but not for ever";
+}
+
+TEST(MissionCore, ViaPointCountsOnceTheRobotIsPastIt) {
+  // Something stands on the corner, so the robot passes 2 m outside of it.
+  for (const bool via : {true, false}) {
+    Rig rig;
+    Command c = rig.make(START, "m1", 1);
+    c.waypoints = {{10, 0, 0}, {10, 10, 0}};
+    c.waypoints[0].via = via;
+    ASSERT_TRUE(rig.core.command(c, rig.now).accepted);
+    rig.step(2);
+    rig.driveTo(5);
+    rig.drive(&rig.y, -2);
+    rig.driveTo(11.5);           // not past the line that halves the corner
+    EXPECT_EQ(0u, rig.core.index());
+    rig.driveTo(12.5);
+    EXPECT_EQ(via ? 1u : 0u, rig.core.index());
+    EXPECT_EQ(State::RUNNING, rig.core.state());
+  }
+}
+
+TEST(MissionCore, ViaPointFarAwayIsNotPassed) {
+  Rig rig;
+  Command c = rig.make(START, "m1", 1);
+  c.waypoints = {{10, 0, 0}, {10, 10, 0}, {0, 10, 0}};
+  c.waypoints[0].via = c.waypoints[1].via = true;
+  ASSERT_TRUE(rig.core.command(c, rig.now).accepted);
+  rig.step(2);
+  rig.driveTo(5);
+  rig.drive(&rig.y, -4);
+  rig.driveTo(15);
+  EXPECT_EQ(State::RUNNING, rig.core.state());
+  EXPECT_EQ(0u, rig.core.index());
 }
 
 int main(int argc, char** argv) {

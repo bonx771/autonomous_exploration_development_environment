@@ -12,6 +12,7 @@ uint32 sequence                  # increases with every new command of one missi
 std_msgs/Header header           # stamp: when the command was issued, 0: unknown
 string map_id
 geometry_msgs/Point[] waypoints  # START only, m, frame header.frame_id, in driving order
+bool[] via                       # START only: waypoint only leads around a wall (see PlanRoute). Empty: none
 ---
 bool accepted
 string message

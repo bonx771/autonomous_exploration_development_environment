@@ -1,0 +1,12 @@
+# /mission/plan_route: finds the way around the walls of the 2D map and returns
+# the waypoints for MissionCommand. Only computes, never moves the robot.
+
+std_msgs/Header header           # frame of all points
+geometry_msgs/Point start        # usually MissionStatus.robot_position
+geometry_msgs/Point[] goals      # in driving order
+---
+bool success
+string message                   # length of the route, or why there is none
+int32 failed_goal                # index of the goal that cannot be reached, -1: none
+geometry_msgs/Point[] waypoints  # via points and all goals in driving order
+bool[] via                       # same length, true: added by the planner

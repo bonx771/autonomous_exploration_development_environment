@@ -13,7 +13,8 @@ namespace waypoint_mission {
 
 struct Waypoint {
   double x, y, z;
-  bool operator==(const Waypoint& o) const { return x == o.x && y == o.y && z == o.z; }
+  bool via = false;  // only leads around a wall, passing it is enough
+  bool operator==(const Waypoint& o) const { return x == o.x && y == o.y && z == o.z && via == o.via; }
 };
 
 // Values of MissionStatus.msg and MissionCommand.srv.
@@ -29,6 +30,7 @@ inline const char* stateName(State s) {
 struct Config {
   std::string frame_id = "map", map_id = "campus_warthog";
   double intermediate_radius = 0.7, final_radius = 0.4;  // m
+  double via_pass_radius = 3.0;   // m, a via point also counts once the robot is past it
   int max_waypoints = 100;
   double data_timeout = 0.5;      // s, odometry, planner report and bridge state
   double switch_grace = 1.0;      // s to keep following the path to the previous waypoint
@@ -208,10 +210,24 @@ class MissionCore {
     }
   }
 
+  // Something may stand right on a via point. It has done its job when the robot
+  // has crossed the line that halves the corner there.
+  bool passedVia() const {
+    if (index_ + 1 >= waypoints_.size() || !waypoints_[index_].via || distance() > config_.via_pass_radius) return false;
+    const Waypoint& w = waypoints_[index_];
+    const Waypoint& next = waypoints_[index_ + 1];
+    const double ax = w.x - (index_ ? waypoints_[index_ - 1].x : start_x_);
+    const double ay = w.y - (index_ ? waypoints_[index_ - 1].y : start_y_);
+    const double bx = next.x - w.x, by = next.y - w.y;
+    const double a = std::hypot(ax, ay), b = std::hypot(bx, by);
+    if (a < 1e-6 || b < 1e-6) return false;
+    return (x_ - w.x)*(ax/a + bx/b) + (y_ - w.y)*(ay/a + by/b) > 0;
+  }
+
   void updateRunning(double now) {
     if (poseValid(now)) {
       const bool last = index_ + 1 == waypoints_.size();
-      if (distance() <= (last ? config_.final_radius : config_.intermediate_radius)) {
+      if (distance() <= (last ? config_.final_radius : config_.intermediate_radius) || passedVia()) {
         ++index_;
         if (last) {
           moving_time_ = now;
@@ -279,6 +295,7 @@ class MissionCore {
     markUsed(id_);
     waypoints_ = c.waypoints;
     index_ = 0;
+    start_x_ = x_; start_y_ = y_;
     last_sequence_ = c.sequence;
     last_command_ = START;
     newGoal(true, now);
@@ -332,7 +349,7 @@ class MissionCore {
     last_command_ = RESUME;
     newGoal(true, now);
     enter(State::READY, "waiting for a path", now);
-    return {true, "resuming at waypoint " + std::to_string(index_ + 1)};
+    return {true, "resuming, " + std::to_string(index_) + " of " + std::to_string(waypoints_.size()) + " waypoints reached"};
   }
 
   Reply wrongMission() const {
@@ -362,6 +379,7 @@ class MissionCore {
   double goal_time_ = 0;
 
   double x_ = 0, y_ = 0;
+  double start_x_ = 0, start_y_ = 0;
   bool have_pose_ = false;
   double pose_time_ = -1e9, plan_time_ = -1e9, gate_time_ = -1e9, moving_time_ = 0;
   PlanInfo plan_;
