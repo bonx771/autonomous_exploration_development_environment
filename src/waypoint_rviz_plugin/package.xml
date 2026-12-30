@@ -13,6 +13,11 @@
   <build_depend>rviz</build_depend>
   <build_depend>qtbase5-dev</build_depend>
 
+  <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>waypoint_mission</depend>
+
   <build_export_depend>roscpp</build_export_depend>
   <build_export_depend>rospy</build_export_depend>
   <build_export_depend>rviz</build_export_depend>

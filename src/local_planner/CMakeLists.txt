@@ -13,9 +13,14 @@ find_package(catkin REQUIRED COMPONENTS
   sensor_msgs
   pcl_ros
   visualization_msgs
+  geometry_msgs
+  message_generation
 )
 
 find_package(PCL REQUIRED)
+
+add_message_files(FILES PlanReport.msg)
+generate_messages(DEPENDENCIES std_msgs geometry_msgs)
 
 ###################################
 ## catkin specific configuration ##
@@ -28,6 +33,8 @@ catkin_package(
   sensor_msgs
   pcl_ros
   visualization_msgs
+  geometry_msgs
+  message_runtime
 )
 
 ###########
@@ -53,6 +60,7 @@ link_directories(
 ## Declare executables
 add_executable(localPlanner src/localPlanner.cpp)
 add_executable(pathFollower src/pathFollower.cpp)
+add_dependencies(localPlanner ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 
 ## Specify libraries to link a library or executable target against
 target_link_libraries(localPlanner ${catkin_LIBRARIES} ${PCL_LIBRARIES})

@@ -8,6 +8,7 @@
 #include <message_filters/synchronizer.h>
 #include <message_filters/sync_policies/approximate_time.h>
 
+#include <std_msgs/Bool.h>
 #include <std_msgs/Int8.h>
 #include <std_msgs/Float32.h>
 #include <nav_msgs/Path.h>
@@ -61,6 +62,9 @@ double autonomySpeed = 1.0;
 double joyToSpeedDelay = 2.0;
 double pathTimeout = 0;    // s without a new path or odometry before stopping, 0: off
 bool stopAtSwitchHold = false;
+string holdTopic;          // Bool, true: the velocity output is blocked downstream. Empty: off
+bool holdMotion = true;
+double holdTime = 0;
 
 float joySpeed = 0;
 float joySpeedRaw = 0;
@@ -188,6 +192,12 @@ void stopHandler(const std_msgs::Int8::ConstPtr& stop)
   safetyStop = stop->data;
 }
 
+void holdHandler(const std_msgs::Bool::ConstPtr& hold)
+{
+  holdMotion = hold->data;
+  holdTime = ros::Time::now().toSec();
+}
+
 int main(int argc, char** argv)
 {
   ros::init(argc, argv, "pathFollower");
@@ -224,6 +234,7 @@ int main(int argc, char** argv)
   nhPrivate.getParam("joyToSpeedDelay", joyToSpeedDelay);
   nhPrivate.getParam("pathTimeout", pathTimeout);
   nhPrivate.getParam("stopAtSwitchHold", stopAtSwitchHold);
+  nhPrivate.getParam("holdTopic", holdTopic);
 
   ros::Subscriber subOdom = nh.subscribe<nav_msgs::Odometry> ("/state_estimation", 5, odomHandler);
 
@@ -234,6 +245,9 @@ int main(int argc, char** argv)
   ros::Subscriber subSpeed = nh.subscribe<std_msgs::Float32> ("/speed", 5, speedHandler);
 
   ros::Subscriber subStop = nh.subscribe<std_msgs::Int8> ("/stop", 5, stopHandler);
+
+  ros::Subscriber subHold;
+  if (!holdTopic.empty()) subHold = nh.subscribe<std_msgs::Bool> (holdTopic, 1, holdHandler);
 
   ros::Publisher pubSpeed = nh.advertise<geometry_msgs::TwistStamped> ("/cmd_vel", 5);
   geometry_msgs::TwistStamped cmd_vel;
@@ -264,6 +278,15 @@ int main(int argc, char** argv)
           path.poses.assign(1, geometry_msgs::PoseStamped());
           pathPointID = 0;
         }
+      }
+
+      // While the output is blocked the robot stands still, but vehicleSpeed
+      // would keep ramping up and be released as a jump. Start again from zero
+      // with a path received after the release.
+      const bool hold = !holdTopic.empty() && (holdMotion || fabs(ros::Time::now().toSec() - holdTime) > 0.5);
+      if (hold) {
+        path.poses.assign(1, geometry_msgs::PoseStamped());
+        pathPointID = 0;
       }
 
       int pathSize = path.poses.size();
@@ -354,8 +377,8 @@ int main(int argc, char** argv)
         vehicleYawRate = 0;
       }
 
-      if (safetyStop >= 1) vehicleSpeed = 0;
-      if (safetyStop >= 2) vehicleYawRate = 0;
+      if (safetyStop >= 1 || hold) vehicleSpeed = 0;
+      if (safetyStop >= 2 || hold) vehicleYawRate = 0;
 
       pubSkipCount--;
       if (pubSkipCount < 0) {

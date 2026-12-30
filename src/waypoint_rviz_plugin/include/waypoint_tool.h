@@ -1,48 +1,45 @@
 #ifndef WAYPOINT_RVIZ_PLUGIN_WAYPOINT_TOOL_H
 #define WAYPOINT_RVIZ_PLUGIN_WAYPOINT_TOOL_H
 
-#include <sstream>
+#ifndef Q_MOC_RUN
+#include <memory>
 #include <ros/ros.h>
-#include <QObject>
-
-#include <sensor_msgs/Joy.h>
-#include <nav_msgs/Odometry.h>
-#include <geometry_msgs/PointStamped.h>
-
-#include "rviz/display_context.h"
-#include "rviz/properties/string_property.h"
-#include "rviz/default_plugin/tools/pose_tool.h"
+#include "mission_client.h"
+#include "rviz/tool.h"
+#endif
 
 namespace rviz
 {
-class StringProperty;
+class BoolProperty;
 
-class WaypointTool : public PoseTool
+// Left click appends a waypoint to the draft shared with MissionPanel. The tool
+// stays active, so a whole route can be clicked without pressing W again, and
+// nothing moves the robot until the mission is started.
+class WaypointTool : public Tool
 {
   Q_OBJECT
 public:
   WaypointTool();
-  virtual ~WaypointTool()
-  {
-  }
-  virtual void onInitialize();
-
-protected:
-  virtual void odomHandler(const nav_msgs::Odometry::ConstPtr& odom);
-  virtual void onPoseSet(double x, double y, double theta);
+  void onInitialize() override;
+  void activate() override;
+  void deactivate() override {}
+  int processMouseEvent(ViewportMouseEvent& event) override;
 
 private Q_SLOTS:
-  void updateTopic();
+  void updateMode();
 
 private:
-  float vehicle_z;
+  void publishDirect(double x, double y);
 
+  std::shared_ptr<waypoint_rviz_plugin::MissionClient> client_;  // null in direct mode
+  bool clicking_ = false;  // from the click that set a waypoint to its release
+
+  // Direct mode: one click drives at once, for the simulations of
+  // vehicle_simulator that run without a mission manager.
+  BoolProperty* direct_property_;
   ros::NodeHandle nh_;
-  ros::Subscriber sub_;
-  ros::Publisher pub_;
+  ros::Publisher pub_waypoint_;
   ros::Publisher pub_joy_;
-
-  StringProperty* topic_property_;
 };
 }
 

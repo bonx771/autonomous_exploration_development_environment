@@ -32,6 +32,7 @@
 
 #include <local_planner/footprint_planner.h>
 #include <local_planner/obstacle_memory.h>
+#include <local_planner/PlanReport.h>
 
 using namespace std;
 
@@ -80,6 +81,7 @@ double joyToCheckObstacleDelay = 5.0;
 double goalClearRange = 0.5;
 double goalX = 0;
 double goalY = 0;
+ros::Time goalStamp;       // of the last /way_point, reported in PlanReport
 
 // Footprint based collision checking. Off by default: other launch files keep
 // the original CMU behaviour.
@@ -283,6 +285,7 @@ void goalHandler(const geometry_msgs::PointStamped::ConstPtr& goal)
 {
   goalX = goal->point.x;
   goalY = goal->point.y;
+  goalStamp = goal->header.stamp;
 }
 
 void speedHandler(const std_msgs::Float32::ConstPtr& speed)
@@ -795,6 +798,7 @@ int main(int argc, char** argv)
   ros::Publisher pubSwept = nh.advertise<visualization_msgs::Marker> ("/local_planner/selected_swept_footprint", 2);
   ros::Publisher pubCollision = nh.advertise<visualization_msgs::Marker> ("/local_planner/collision_points", 2);
   ros::Publisher pubStatus = nh.advertise<std_msgs::String> ("/local_planner/status", 5);
+  ros::Publisher pubReport = nh.advertise<local_planner::PlanReport> ("/local_planner/plan_report", 5);
   double computeSum = 0, computeMax = 0;
   int computeNum = 0;
   ros::WallTime statTime = ros::WallTime::now(), markerTime;
@@ -844,6 +848,21 @@ int main(int argc, char** argv)
 
   printf ("\nInitialization complete.\n\n");
 
+  // Tells which goal the path just published belongs to.
+  const auto publishReport = [&](bool dataFresh, bool pathFound, const char* state) {
+    local_planner::PlanReport report;
+    report.header = path.header;
+    report.goal_stamp = goalStamp;
+    report.goal.x = goalX;
+    report.goal.y = goalY;
+    report.autonomy_mode = autonomyMode;
+    report.footprint_check_active = useFootprintCollision && checkObstacle;
+    report.data_fresh = dataFresh;
+    report.path_found = pathFound;
+    report.state = state;
+    pubReport.publish(report);
+  };
+
   ros::Rate rate(100);
   bool status = ros::ok();
   while (status) {
@@ -870,6 +889,7 @@ int main(int argc, char** argv)
           std_msgs::String status;
           status.data = terrainStale ? "state=STOP_STALE_TERRAIN" : "state=STOP_STALE_ODOM";
           pubStatus.publish(status);
+          publishReport(false, false, status.data.c_str() + 6);
           if (now - startTime > 5.0) {
             ROS_WARN_THROTTLE(2.0, "localPlanner stop: %s data is stale (terrain %.2f s, odometry %.2f s).",
                               terrainStale ? "terrain" : "odometry", now - terrainCloudTime, now - odomTime);
@@ -1281,15 +1301,17 @@ int main(int argc, char** argv)
         #endif
       }
 
+      const char* state = !useFootprintCollision ? "FOOTPRINT_CHECK_DISABLED" :
+                          !footprintActive ? "CHECK_OFF_BY_OPERATOR" : pathFound ? "SAFE" :
+                          footprintPlanner.currentPoseSafe() ? "STOP_NO_SAFE_PATH" : "STOP_OBSTACLE_INSIDE_MARGIN";
+      publishReport(true, pathFound, state);
+
       if (useFootprintCollision) {
         const double computeTime = (ros::WallTime::now() - computeStart).toSec() * 1000.0;
         computeSum += computeTime;
         computeMax = max(computeMax, computeTime);
         computeNum++;
         const local_planner::FootprintPlanner::Stats& stats = footprintPlanner.stats;
-        const bool poseSafe = footprintPlanner.currentPoseSafe();
-        const char* state = !footprintActive ? "CHECK_OFF_BY_OPERATOR" : pathFound ? "SAFE" :
-                            poseSafe ? "STOP_NO_SAFE_PATH" : "STOP_OBSTACLE_INSIDE_MARGIN";
         char text[400];
         snprintf(text, sizeof(text), "state=%s candidates=%d prefilter_rejected=%d footprint_rejected=%d valid=%d "
                  "groups_rejected=%d clearance=%.2f memory=%d compute_ms=%.1f", state, stats.candidates,

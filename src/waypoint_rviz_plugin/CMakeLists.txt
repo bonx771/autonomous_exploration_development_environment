@@ -5,6 +5,10 @@ find_package(catkin REQUIRED COMPONENTS
   roscpp
   rospy
   rviz
+  geometry_msgs
+  sensor_msgs
+  visualization_msgs
+  waypoint_mission
 )
 
 set(CMAKE_AUTOMOC ON)
@@ -22,7 +26,7 @@ add_definitions(-DQT_NO_KEYWORDS)
 
 catkin_package(
   LIBRARIES  ${PROJECT_NAME}
-  CATKIN_DEPENDS roscpp rviz
+  CATKIN_DEPENDS roscpp rviz waypoint_mission
 )
 
 include_directories(
@@ -32,9 +36,13 @@ include_directories(
 )
 
 set(HEADER_FILES
+        include/mission_client.h
+        include/mission_panel.h
         include/waypoint_tool.h
 )
 set(SRC_FILES
+    src/mission_client.cpp
+    src/mission_panel.cpp
     src/waypoint_tool.cpp
 )
 

@@ -74,6 +74,10 @@
   <arg name="deskew_time_step" default="0.002"/>
   <arg name="max_scan_duration" default="0.20"/>
   <arg name="terrain_exclusion_radius" default="0.0"/>
+  <!-- Các hướng thân xe che tia LiDAR; bỏ điểm ma do tia dội vào xe. Phải đo lại
+       khi đổi vị trí LiDAR hoặc lắp thêm thiết bị trên nắp xe. -->
+  <arg name="self_occlusion_file"
+       default="$(find velicle_outdoor)/config/self_occlusion.yaml"/>
 
   <!-- Lọc vật cản giả trên dốc (terrainAnalysis).
        terrain_max_comp_slope: độ dốc mặt đường tối đa được bù (độ); mặt
@@ -151,6 +155,25 @@
        pathFollower giảm tốc về 0 để xoay, nên quá nhỏ sẽ gây giật cục. -->
   <arg name="heading_error_threshold" default="0.25"/>
   <arg name="command_output_enabled" default="true"/>
+
+  <!-- Nhiệm vụ nhiều waypoint (waypoint_mission). Xe chỉ tự chạy khi có nhiệm vụ
+       RUNNING: chấm waypoint trong RViz rồi bấm R, hoặc gọi /mission/command.
+       use_mission_manager: tắt = xe chạy ngay theo mọi /way_point như trước, chỉ
+         để mô phỏng/rosbag. Khi tắt mà use_sim_time=false thì lệnh ra xe bị khóa.
+       intermediate_waypoint_radius / final_waypoint_radius: khoảng cách (m) từ
+         base_link tới waypoint để coi là đã đến, không xét hướng xe. Điểm cuối
+         đặt nhỏ thì xe phải tiến lùi để vào đúng tâm; không đặt dưới 0.4 vì
+         pathFollower ngừng tiến khi còn cách 0.3 m (stopDisThre).
+       mission_update_rate: tần số (Hz) xét waypoint và phát quyền chạy.
+       mission_permission_timeout: mất quyền chạy quá mức này (s) thì bridge dừng xe.
+       mission_map_id: mọi lệnh START phải ghi đúng tên bản đồ này. -->
+  <arg name="use_mission_manager" default="true"/>
+  <arg name="intermediate_waypoint_radius" default="1.0"/>
+  <arg name="final_waypoint_radius" default="1.0"/>
+  <arg name="mission_update_rate" default="10.0"/>
+  <arg name="mission_permission_timeout" default="0.5"/>
+  <arg name="max_waypoints" default="100"/>
+  <arg name="mission_map_id" default="campus_warthog"/>
   <arg name="stamped_cmd_topic"
        default="/velicle_outdoor/cmd_vel_stamped"/>
   <arg name="base_cmd_topic" default="/cmd_vel"/>
@@ -241,6 +264,7 @@
            value="$(eval float(arg('vehicle_width')) / 2 + 0.02)"/>
     <param name="self_filter_min_z" value="-0.45"/>
     <param name="self_filter_max_z" value="1.30"/>
+    <rosparam command="load" file="$(arg self_occlusion_file)"/>
     <param name="adjust_z_from_terrain"
            value="$(arg adjust_z_from_terrain)"/>
     <param name="base_height_above_ground"
@@ -253,6 +277,8 @@
     <param name="terrain_max_z_step" value="$(arg terrain_max_z_step)"/>
   </node>
 
+  <!-- Bridge chỉ nhận lái tay khi /joy còn mới, nên joy_node phải phát đều. -->
+  <param if="$(arg run_ps3joy)" name="/ps3_joy/autorepeat_rate" value="10.0"/>
   <include if="$(arg run_ps3joy)"
            file="$(find ps3joy)/launch/ps3.launch"/>
 
@@ -425,6 +451,9 @@
       <!-- Không bám tiếp path cũ khi localPlanner hoặc odometry ngừng cập nhật. -->
       <param name="pathTimeout" value="$(arg planner_data_timeout)"/>
       <param name="stopAtSwitchHold" value="$(arg use_footprint_collision)"/>
+      <!-- Khi bridge khóa thì giữ vận tốc ở 0 và bỏ path cũ, để lúc mở khóa xe
+           tăng tốc lại từ đầu theo path mới. -->
+      <param name="holdTopic" value="/velicle_outdoor/motion_hold"/>
       <param name="twoWayDrive" value="$(arg two_way_drive)"/>
       <param name="lookAheadDis" value="0.8"/>
       <param name="yawRateGain" value="2.5"/>
@@ -456,6 +485,32 @@
     </node>
   </group>
 
+  <!-- Không đặt required: nếu node này chết thì bridge tự khóa xe, node khởi động
+       lại ở trạng thái IDLE và không chạy tiếp nhiệm vụ cũ. -->
+  <node if="$(arg use_mission_manager)"
+        pkg="waypoint_mission"
+        type="waypointMissionManager"
+        name="waypointMissionManager"
+        output="screen"
+        respawn="true"
+        respawn_delay="2">
+    <param name="frame_id" value="$(arg map_frame)"/>
+    <param name="map_id" value="$(arg mission_map_id)"/>
+    <param name="intermediate_waypoint_radius"
+           value="$(arg intermediate_waypoint_radius)"/>
+    <param name="final_waypoint_radius" value="$(arg final_waypoint_radius)"/>
+    <param name="mission_update_rate" value="$(arg mission_update_rate)"/>
+    <param name="max_waypoints" value="$(arg max_waypoints)"/>
+    <param name="data_timeout" value="$(arg planner_data_timeout)"/>
+    <param name="motion_gate_topic" value="/velicle_outdoor/motion_gate"/>
+    <!-- /state_estimation là pose của LiDAR; đổi về base_link để đo khoảng cách. -->
+    <param name="sensorOffsetX" value="$(arg lidar_x)"/>
+    <param name="sensorOffsetY" value="$(arg lidar_y)"/>
+    <param name="sensorOffsetZ" value="$(arg lidar_z)"/>
+    <param name="base_height_above_ground"
+           value="$(arg base_height_above_ground)"/>
+  </node>
+
   <node pkg="tf2_ros"
         type="static_transform_publisher"
         name="sensor_to_vehicle"
@@ -482,9 +537,18 @@
       <param name="emergency_stop_topic"
              value="/velicle_outdoor/emergency_stop"/>
       <param name="enabled_on_start" value="$(arg command_output_enabled)"/>
-      <!-- Không cho chạy xe thật với bộ kiểm tra va chạm cũ. -->
+      <!-- Không cho chạy xe thật với bộ kiểm tra va chạm cũ hoặc khi không có
+           Mission Manager. -->
       <param name="output_locked"
-             value="$(eval not arg('use_footprint_collision') and not arg('use_sim_time'))"/>
+             value="$(eval not (arg('use_footprint_collision') and arg('use_mission_manager')) and not arg('use_sim_time'))"/>
+      <param name="require_mission_permission"
+             value="$(arg use_mission_manager)"/>
+      <param name="mission_permission_topic" value="/mission/run_permission"/>
+      <param name="mission_permission_timeout"
+             value="$(arg mission_permission_timeout)"/>
+      <!-- Lái tay qua /joy + pathFollower chỉ được nhận khi có bật tay cầm. Tay cầm
+           gốc của Warthog đi thẳng vào twist_mux nên không qua bridge này. -->
+      <param name="allow_manual_control" value="$(arg run_ps3joy)"/>
       <param name="allow_reverse" value="$(arg two_way_drive)"/>
       <param name="command_timeout" value="0.30"/>
       <param name="publish_rate" value="30.0"/>

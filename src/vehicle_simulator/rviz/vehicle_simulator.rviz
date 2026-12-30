@@ -369,7 +369,7 @@ Visualization Manager:
   Tools:
     - Class: rviz/MoveCamera
     - Class: rviz/WaypointTool
-      Topic: waypoint
+      Direct Mode: true
   Value: true
   Views:
     Current:

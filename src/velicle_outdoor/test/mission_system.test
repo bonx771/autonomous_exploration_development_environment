@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- The unmodified outdoor launch against fake_warthog.py. rostest starts its
+       own ROS master, so nothing here can reach a real robot. -->
+  <arg name="scenario" default="flow"/>
+
+  <node pkg="velicle_outdoor" type="fake_warthog.py" name="fake_warthog"
+        args="$(arg scenario)" output="screen" required="true"/>
+
+  <include file="$(find velicle_outdoor)/launch/system_campus_outdoor.launch">
+    <arg name="run_lidar" value="false"/>
+    <arg name="run_local_odom_imu" value="false"/>
+    <arg name="run_imu_driver" value="false"/>
+    <arg name="run_rviz" value="false"/>
+    <arg name="run_saved_map_visualization" value="false"/>
+    <arg name="run_sensor_scan_generation" value="false"/>
+  </include>
+
+  <test pkg="velicle_outdoor" type="mission_system_test.py"
+        test-name="mission_$(arg scenario)" args="$(arg scenario)"
+        time-limit="150"/>
+</launch>

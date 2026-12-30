@@ -1,0 +1,17 @@
+# /mission/command: the only way to control a mission, used alike by RViz and
+# by any remote controller. See README.md for the full contract.
+
+uint8 START=1    # carries the complete waypoint list
+uint8 PAUSE=2
+uint8 RESUME=3
+uint8 CANCEL=4
+
+uint8 command
+string mission_id                # 1..64 characters out of A-Z a-z 0-9 _ . : -
+uint32 sequence                  # increases with every new command of one mission
+std_msgs/Header header           # stamp: when the command was issued, 0: unknown
+string map_id
+geometry_msgs/Point[] waypoints  # START only, m, frame header.frame_id, in driving order
+---
+bool accepted
+string message

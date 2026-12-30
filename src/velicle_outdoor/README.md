@@ -26,6 +26,11 @@ robot thật. Tên `velicle_outdoor` được giữ đúng theo tên package đ�
 Nó có thể bám cao độ địa hình từ `/terrain_map`, tương tự phần điều chỉnh Z
 của simulator nhưng nằm hoàn toàn trong package mới.
 
+Các tia LiDAR bị thân xe che được bỏ theo bảng góc trong
+`config/self_occlusion.yaml`: chúng dội hai lần và báo điểm ma dưới mặt đất, làm
+mặt đường phía trước bị coi là vật cản. Phải đo lại bảng này khi đổi vị trí
+LiDAR hoặc lắp thêm thiết bị trên nắp xe.
+
 Camera chưa được đưa vào launch vì pipeline campus không dùng ảnh để tạo
 `/terrain_map` hoặc `/path`; camera có thể tiếp tục chạy bằng driver riêng để
 quan sát/ghi dữ liệu mà không ảnh hưởng luồng điều khiển này.
@@ -63,13 +68,18 @@ roslaunch velicle_outdoor system_campus_outdoor.launch
 Launch đã đặt sẵn `lidar_x=0.0`, `lidar_y=0.0`, `lidar_z=0.93` và
 `command_output_enabled=true`, nên không cần nhập lại khi chạy bình thường.
 
+Xe **không tự chạy** sau khi launch. Trong RViz: bấm `W`, chấm lần lượt các
+waypoint bằng chuột trái, bấm `R` để chạy, `P` để tạm dừng, `S` để hủy. Chi tiết và
+cách gửi nhiệm vụ từ chương trình khác: xem `waypoint_mission/README.md`.
+
 Launch mặc định chạy:
 
 1. IMU và EKF từ `amcl_odom_tf.launch`;
 2. Helios từ `rslidar_sdk/start.launch`;
 3. interface dữ liệu robot thật;
 4. terrain analysis 3D và local planner;
-5. bridge lệnh tốc độ ở trạng thái **ENABLED**;
+5. Mission Manager và bridge lệnh tốc độ; bridge **ENABLED** nhưng vẫn khóa cho tới
+   khi có nhiệm vụ RUNNING;
 6. bản đồ `maps/pointcloud.ply` lên `/overall_map`;
 7. RViz cấu hình campus.
 
@@ -116,8 +126,11 @@ nghiêng đúng chiều trước khi thử bánh.
 
 ## Điều khiển bridge và dừng khẩn cấp
 
-Bridge mặc định đã mở và chuyển lệnh autonomy sang `/cmd_vel`. Nếu trước đó đã
-khóa bridge bằng service, mở lại bằng:
+Bridge chuyển lệnh autonomy sang `/cmd_vel` chỉ khi Mission Manager đang phát quyền
+chạy (`/mission/run_permission`); mất quyền này quá `0.50 s` thì dừng xe. Lý do đang
+khóa: `rostopic echo -n1 /velicle_outdoor/motion_gate`. Sau khi khóa bằng service hoặc
+emergency stop, nhiệm vụ chuyển sang PAUSED và phải bấm `R` để chạy tiếp. Nếu trước đó
+đã khóa bridge bằng service, mở lại bằng:
 
 ```bash
 rosservice call /velicle_outdoor/cmd_vel_safety_bridge/set_enabled "data: true"
