@@ -1,0 +1,16 @@
+<library path="lib/libwaypoint_rviz_plugin">
+    <class name="rviz/WaypointTool"
+           type="rviz::WaypointTool"
+           base_class_type="rviz::Tool">
+        <description>
+            A tool for clicking the waypoints of a mission
+        </description>
+    </class>
+    <class name="waypoint_rviz_plugin/MissionPanel"
+           type="waypoint_rviz_plugin::MissionPanel"
+           base_class_type="rviz::Panel">
+        <description>
+            Waypoint list, progress and control of the current mission
+        </description>
+    </class>
+</library>

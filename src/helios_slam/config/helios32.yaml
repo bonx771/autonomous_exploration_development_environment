@@ -1,0 +1,7 @@
+# Fixed elevation error of each laser line of THIS Helios 32, in degrees, ring 0 (lowest) first.
+# Measured on 2026-12-31 from the road surface in four separate parts of the drive; the
+# four results differ by a standard deviation of at most 0.035 deg. Rings 0-5 do not reach the ground outside the robot (0),
+# rings 21-31 look above the road: one common value, chosen so that building walls along the
+# hill stay vertical in the map (0.0 leaves -0.4 deg of tilt there, 0.2 leaves +0.9 deg).
+# After replacing the LiDAR set the list to [] and measure again.
+ring_elevation_offset_deg: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.054, -0.050, -0.154, 0.075, -0.192, -0.104, 0.0, 0.123, 0.049, 0.102, 0.246, 0.170, 0.243, 0.109, 0.245, 0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.060, 0.060]

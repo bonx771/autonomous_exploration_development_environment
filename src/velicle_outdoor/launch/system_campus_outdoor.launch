@@ -191,12 +191,13 @@
        waypoint trung gian ở các góc cua. run_map_2D=false: không có bản đồ và
        không tìm đường, xe đi thẳng tới từng waypoint như trước.
        route_min_clearance: khoảng cách tối thiểu (m) từ tâm xe tới tường và vùng
-         chưa quét, không đặt dưới 0.75 (nửa bề ngang xe là 0.7).
+         chưa quét, không đặt dưới 0.75 (nửa bề ngang xe là 0.7). Cửa nhà xe chỉ
+         rộng khoảng 1.7 m: đặt từ 0.85 trở lên thì không tìm được đường ra.
        route_preferred_clearance: khoảng cách ưu tiên (m) khi đủ chỗ. -->
   <arg name="run_map_2D" default="true"/>
   <arg name="map_2D_file"
        default="$(find velicle_outdoor)/maps/map_2D/map_2D.yaml"/>
-  <arg name="route_min_clearance" default="1.0"/>
+  <arg name="route_min_clearance" default="0.8"/>
   <arg name="route_preferred_clearance" default="3.0"/>
   <arg name="check_terrain_conn" default="false"/>
 

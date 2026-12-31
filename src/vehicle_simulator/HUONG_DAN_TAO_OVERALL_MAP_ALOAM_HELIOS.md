@@ -22,6 +22,12 @@ mặc định của `system_campus_outdoor.launch`.
 
 Không dùng GPS, RTK, wheel odometry hoặc IMU trong quy trình này.
 
+> **Quét map mới: nên dùng `helios_slam` thay cho A-LOAM.** A-LOAM trong tài liệu
+> này bị lệch độ cao khi lên/xuống dốc và quay nhiều lần. `helios_slam` tự lưu
+> `pointcloud.ply` và map 2D khi nhấn `Ctrl+C`, nên không cần các mục 3–5 và 7–9 (vẫn
+> lái xe như mục 6). Cách chạy:
+> [helios_slam/README.md](../helios_slam/README.md).
+
 > File `pointcloud.ply` chỉ tạo `/overall_map` để hiển thị trong RViz và
 > tính metric. Gazebo không dùng file PLY này để ray-cast LiDAR. Muốn tạo môi
 > trường mô phỏng hoàn chỉnh còn phải dựng collision mesh `.dae` hoặc
@@ -50,13 +56,14 @@ toàn cục.
 
 ## 2. Source workspace trong mỗi terminal
 
-Trong mỗi terminal dùng để chạy Helios, A-LOAM hoặc ghi rosbag:
+`roslaunch velicle_outdoor ...` không cần source gì: `~/.bashrc` đã tự nạp
+(`~/loc_ws/tu_nap.sh`). Chỉ source khi chạy trong script `.sh`:
 
 ```bash
 source /opt/ros/noetic/setup.bash
 source /home/cuong/warthog/devel/setup.bash
 source /home/cuong/warthog_full/devel/setup.bash
-source /home/cuong/autonomous_exploration_development_environment/devel/setup.bash
+source /home/cuong/autonomous_exploration_development_environment/devel/setup.bash --extend
 ```
 
 Workspace `autonomous_exploration_development_environment` phải được source
@@ -377,7 +384,7 @@ Không dùng `cat` để đọc toàn bộ file PLY binary.
 
 ```bash
 source /opt/ros/noetic/setup.bash
-source /home/cuong/autonomous_exploration_development_environment/devel/setup.bash
+source /home/cuong/autonomous_exploration_development_environment/devel/setup.bash --extend
 
 rosrun visualization_tools visualizationTools \
   __name:=visualizationToolsOverallMap \
@@ -409,7 +416,7 @@ và publish:
 
 ```bash
 source /opt/ros/noetic/setup.bash
-source /home/cuong/autonomous_exploration_development_environment/devel/setup.bash
+source /home/cuong/autonomous_exploration_development_environment/devel/setup.bash --extend
 
 rviz -d "$(rospack find vehicle_simulator)/rviz/vehicle_simulator.rviz"
 ```
@@ -493,6 +500,9 @@ Nguyên nhân thường gặp:
 
 Nên xử lý lỗi A-LOAM trước khi merge PCD. Subsampling không sửa được sai lệch
 pose.
+
+Nếu map lệch sau khi lên/xuống dốc hoặc quay nhiều lần, quét bằng
+[helios_slam](../helios_slam/README.md).
 
 ### PLY có map nhưng không thấy trong RViz
 

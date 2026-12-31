@@ -58,7 +58,7 @@ vị trí hiện tại của xe.
 - Điểm trung gian được tính là đã qua khi xe cách nó không quá 1 m, hoặc khi xe đã vượt
   qua góc cua đó trong phạm vi 3 m. Nhờ vậy có vật đứng đúng chỗ đó xe vẫn đi tiếp.
 - Waypoint không tới được có màu đỏ, panel ghi lý do và `R` bị từ chối: nằm ngoài bản đồ,
-  trên vùng chưa quét, cách tường dưới 0.75 m, hoặc mọi lối đi hẹp hơn 2 m. Bộ tìm
+  trên vùng chưa quét, cách tường dưới 0.75 m, hoặc mọi lối đi hẹp hơn 1.6 m. Bộ tìm
   đường không tự dời waypoint.
 - Tường và vật cản lấy từ bản đồ 2D. Vật mới xuất hiện do local planner tránh; nếu nó
   chặn hẳn lối đi thì xe đứng chờ, chưa tự tìm đường khác.

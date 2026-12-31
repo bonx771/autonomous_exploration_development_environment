@@ -1,0 +1,1278 @@
+diff --git a/src/velicle_outdoor/launch/system_campus_outdoor.launch b/src/velicle_outdoor/launch/system_campus_outdoor.launch
+index 419c3b1..0986f83 100644
+--- a/src/velicle_outdoor/launch/system_campus_outdoor.launch
++++ b/src/velicle_outdoor/launch/system_campus_outdoor.launch
+@@ -187,17 +187,24 @@
+        default="$(find velicle_outdoor)/maps/pointcloud.ply"/>
+   <!-- Bản đồ 2D đi được, tạo từ PLY ở trên: trắng = đi được, đen = vật cản,
+        xám = chưa quét. Sửa bằng GIMP được, không đổi kích thước ảnh.
+-       Waypoint khuất sau tường: routePlanner tìm đường trên bản đồ này và thêm
+-       waypoint trung gian ở các góc cua. run_map_2D=false: không có bản đồ và
+-       không tìm đường, xe đi thẳng tới từng waypoint như trước.
++       routePlanner tìm đường trên bản đồ này và chấm các waypoint trung gian: ở
++       giữa đường, qua cua thành cung tròn, quay đầu bằng một vòng cua nếu đủ chỗ.
++       Lái xe và tránh vật cản vẫn là localPlanner. run_map_2D=false: không có bản
++       đồ và không tìm đường, xe đi thẳng tới từng waypoint như trước.
++       map_2D_road_file: mặt đường giữa hai mép (trắng), cùng cỡ với bản đồ 2D,
++         helios_slam lưu kèm hoặc tạo bằng helios_slam_road. Để trống hay không có
++         file: chỉ căn giữa hai bên tường.
+        route_min_clearance: khoảng cách tối thiểu (m) từ tâm xe tới tường và vùng
+          chưa quét, không đặt dưới 0.75 (nửa bề ngang xe là 0.7).
+-       route_preferred_clearance: khoảng cách ưu tiên (m) khi đủ chỗ. -->
++       route_preferred_clearance: đường rộng tới 2 lần số này (m) thì đi giữa.
++       route_min_radius: bán kính cua gắt nhất (m). -->
+   <arg name="run_map_2D" default="true"/>
+   <arg name="map_2D_file"
+        default="$(find velicle_outdoor)/maps/map_2D/map_2D.yaml"/>
+-  <arg name="route_min_clearance" default="1.0"/>
+-  <arg name="route_preferred_clearance" default="3.0"/>
++  <arg name="map_2D_road_file" default=""/>
++  <arg name="route_min_clearance" default="0.8"/>
++  <arg name="route_preferred_clearance" default="5.0"/>
++  <arg name="route_min_radius" default="2.0"/>
+   <arg name="check_terrain_conn" default="false"/>
+ 
+   <param name="/use_sim_time" value="$(arg use_sim_time)"/>
+@@ -622,6 +629,10 @@
+       <param name="min_clearance" value="$(arg route_min_clearance)"/>
+       <param name="preferred_clearance"
+              value="$(arg route_preferred_clearance)"/>
++      <param name="min_radius" value="$(arg route_min_radius)"/>
++      <param name="waypoint_radius"
++             value="$(arg intermediate_waypoint_radius)"/>
++      <param name="road_file" type="str" value="$(arg map_2D_road_file)"/>
+     </node>
+   </group>
+ 
+diff --git a/src/waypoint_mission/CMakeLists.txt b/src/waypoint_mission/CMakeLists.txt
+index bc263cf..50f7281 100644
+--- a/src/waypoint_mission/CMakeLists.txt
++++ b/src/waypoint_mission/CMakeLists.txt
+@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.0.2)
+ project(waypoint_mission)
+ 
+ add_compile_options(-std=c++14 -Wall -Wextra)
++if(NOT CMAKE_BUILD_TYPE)
++  set(CMAKE_BUILD_TYPE Release)  # planning a route takes 20 times longer without
++endif()
+ 
+ find_package(catkin REQUIRED COMPONENTS
+   geometry_msgs
+@@ -9,6 +12,7 @@ find_package(catkin REQUIRED COMPONENTS
+   message_generation
+   nav_msgs
+   roscpp
++  sensor_msgs
+   std_msgs
+   tf2
+   visualization_msgs
+@@ -27,7 +31,7 @@ generate_messages(DEPENDENCIES geometry_msgs std_msgs)
+ 
+ catkin_package(
+   INCLUDE_DIRS include
+-  CATKIN_DEPENDS geometry_msgs local_planner message_runtime nav_msgs roscpp std_msgs tf2 visualization_msgs
++  CATKIN_DEPENDS geometry_msgs local_planner message_runtime nav_msgs roscpp sensor_msgs std_msgs tf2 visualization_msgs
+ )
+ 
+ include_directories(include ${catkin_INCLUDE_DIRS})
+diff --git a/src/waypoint_mission/README.md b/src/waypoint_mission/README.md
+index fa5e512..22bf65f 100644
+--- a/src/waypoint_mission/README.md
++++ b/src/waypoint_mission/README.md
+@@ -11,7 +11,7 @@ RViz (chấm điểm, phím R/P/S)      Vali điều khiển (sau này)
+       |               v                                            v
+       |         localPlanner -> /path -> pathFollower -> cmdVelSafetyBridge -> /cmd_vel
+       |
+-      +--> service /mission/plan_route: routePlanner tìm đường vòng qua tường trên /map_2D
++      +--> service /mission/plan_route: routePlanner chấm waypoint trung gian trên /map_2D
+ ```
+ 
+ Mission Manager không biết lệnh đến từ RViz hay từ nơi khác. Local planner vẫn
+@@ -45,29 +45,44 @@ Màu waypoint: xám = chưa tới, xanh dương = đang tới, xanh lá = đã t
+ bản đồ 2D, **không phải** đường đã kiểm tra an toàn; đường an toàn là `/path` (xanh lá,
+ do local planner tính từ LiDAR).
+ 
+-## Waypoint khuất sau tường
++## Waypoint trung gian
+ 
+ Local planner chỉ nhìn khoảng 7 m và đi thẳng về phía waypoint, nên sẽ kẹt trước tường
+-nếu đích nằm bên kia. Mỗi khi danh sách nháp thay đổi, RViz hỏi `routePlanner`; node này
+-tìm đường trên bản đồ 2D và thêm waypoint trung gian ở các góc cua. Đường và các điểm đó
+-hiện ra ngay để xem trước, xe chỉ chạy khi bấm `R`. Lúc bấm `R`, đường được tính lại từ
+-vị trí hiện tại của xe.
++nếu đích nằm bên kia, và không biết đâu là giữa đường. Mỗi khi danh sách nháp thay đổi,
++RViz hỏi `routePlanner`; node này tìm đường và thêm waypoint trung gian. Đường và các điểm
++đó hiện ra ngay để xem trước, xe chỉ chạy khi bấm `R`. Lúc bấm `R`, đường được tính lại từ
++vị trí và hướng hiện tại của xe. Lái xe và tránh vật cản vẫn là local planner.
++
++Đường được chọn như sau:
++
++- **Giữa đường**: giữa hai mép nếu có `map_2D_road.pgm` (xem README của `helios_slam`),
++  nếu không thì giữa hai bên tường. Đường rộng hơn 10 m thì không cần đúng giữa. Leo qua
++  mép đường chỉ khi không còn lối khác hoặc waypoint nằm ngoài mặt đường.
++- **Cua thành cung tròn**, bán kính ít nhất 2 m, rộng hơn nếu đủ chỗ.
++- **Quay đầu bằng một vòng cua** theo hướng xe đang đứng. Cần lòng đường khoảng 6 m; hẹp
++  hơn thì xe lùi một đoạn rồi tiến. Chỗ đổi chiều có thêm một điểm trung gian xa hơn 1 m,
++  để xe lùi đủ rồi mới tiến.
++- **Vật LiDAR đang thấy** quanh xe (`/terrain_map`) được tính như tường. Nếu vì thế mà hết
++  đường thì tính lại chỉ với bản đồ, message ghi *something that is not in the map stands
++  in the way*.
+ 
+ - Điểm trung gian là chấm nhỏ, tên `WP2.1`, `WP2.2`: điểm thứ nhất, thứ hai trên đường
+-  tới `WP2`. Trong panel, cột Status của chúng ghi *Around wall*.
++  tới `WP2`. Trong panel, cột Status của chúng ghi *Around wall*, kể cả trên đường thẳng.
+ - Điểm trung gian được tính là đã qua khi xe cách nó không quá 1 m, hoặc khi xe đã vượt
+   qua góc cua đó trong phạm vi 3 m. Nhờ vậy có vật đứng đúng chỗ đó xe vẫn đi tiếp.
+ - Waypoint không tới được có màu đỏ, panel ghi lý do và `R` bị từ chối: nằm ngoài bản đồ,
+-  trên vùng chưa quét, cách tường dưới 0.75 m, hoặc mọi lối đi hẹp hơn 2 m. Bộ tìm
++  trên vùng chưa quét, cách tường dưới 0.75 m, hoặc mọi lối đi hẹp hơn 1.6 m. Bộ tìm
+   đường không tự dời waypoint.
+-- Tường và vật cản lấy từ bản đồ 2D. Vật mới xuất hiện do local planner tránh; nếu nó
+-  chặn hẳn lối đi thì xe đứng chờ, chưa tự tìm đường khác.
++- Vật xuất hiện sau khi bấm `R` do local planner tránh; nếu nó chặn hẳn lối đi thì xe
++  đứng chờ, chưa tự tìm đường khác.
+ - Đường chỉ đúng khi xe định vị đúng trên bản đồ. Trước khi bấm `R`, kiểm tra tường
+   LiDAR trùng với tường của bản đồ.
+ - Không có `routePlanner` (`run_map_2D:=false`, mô phỏng): xe đi thẳng tới từng waypoint,
+   panel ghi *No route planner*.
+ 
+-Chỉnh `route_min_clearance`, `route_preferred_clearance` trong launch.
++Chỉnh trong launch: `route_min_radius` (cua rộng hơn thì tăng), `route_preferred_clearance`,
++`route_min_clearance`, `map_2D_road_file`. Các hệ số khác nằm trong `RouteConfig` của
++`include/waypoint_mission/route_core.h`.
+ 
+ ## Trạng thái
+ 
+@@ -108,7 +123,7 @@ COMPLETED/CANCELLED/FAULT --START với mission_id mới--> READY
+ | `header.frame_id` | `map` | Bỏ trống |
+ | `map_id` | Đúng `mission_map_id` của launch, mặc định `campus_warthog` | Bỏ trống |
+ | `waypoints` | 1..100 điểm theo thứ tự chạy, tính cả điểm trung gian | Bỏ trống |
+-| `via` | Bỏ trống, hoặc dài bằng `waypoints`: `true` = điểm trung gian ở góc cua | Bỏ trống |
++| `via` | Bỏ trống, hoặc dài bằng `waypoints`: `true` = điểm trung gian | Bỏ trống |
+ 
+ Tọa độ tính bằng mét trong frame `map`. `z` chỉ dùng để hiển thị, có thể để 0.
+ 
+@@ -158,7 +173,8 @@ Hoặc từ file JSON: `rosrun waypoint_mission mission_command.py mission.json`
+ 
+ Chỉ tính, không làm xe chạy. Gửi `header.frame_id` = `map`, `start` (thường là
+ `robot_position` trong status) và `goals`. Nhận `success`, `message`, `failed_goal` (số thứ
+-tự từ 0 của đích không tới được), `waypoints` và `via`.
++tự từ 0 của đích không tới được), `waypoints` và `via`. Nếu `start` là chỗ xe đang đứng thì
++đường bắt đầu theo hướng của xe, nếu không thì theo hướng bất kỳ.
+ 
+ ### Topic
+ 
+diff --git a/src/waypoint_mission/include/waypoint_mission/route_core.h b/src/waypoint_mission/include/waypoint_mission/route_core.h
+index 830aae0..a381f2e 100644
+--- a/src/waypoint_mission/include/waypoint_mission/route_core.h
++++ b/src/waypoint_mission/include/waypoint_mission/route_core.h
+@@ -1,14 +1,18 @@
+ #pragma once
+-// Route over the 2D map, reduced to the few waypoints that lead localPlanner
+-// around the walls. ROS free, so that it can be unit tested; routePlanner.cpp
+-// connects it to the map topic and to the service.
++// Route over the 2D map for localPlanner, as a chain of waypoints: in the middle
++// of the road, through bends that can be driven without stopping, turning round
++// in an arc where there is room. localPlanner still drives and avoids obstacles.
++// ROS free, so that it can be unit tested; routePlanner.cpp connects it to the
++// map topic and to the service.
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+ #include <functional>
++#include <limits>
+ #include <queue>
+ #include <string>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -16,28 +20,44 @@
+ 
+ namespace waypoint_mission {
+ 
+-// Distances are measured from the centre of the robot, half its width is 0.7 m.
++constexpr float kFar = 1e30f;   // no way
++
++// Distances are measured from the centre of the robot unless they say otherwise.
+ struct RouteConfig {
+-  double min_clearance = 1.0;        // m to walls and unscanned ground, never less
+-  double preferred_clearance = 3.0;  // m, kept wherever there is room
+-  // m, of the straight legs. The robot turns off up to one waypoint radius (1 m)
+-  // before a via point and must still get past the corner of the wall.
+-  double leg_clearance = 1.8;
++  double min_clearance = 0.8;     // m to walls and unscanned ground, never less
++  double body_length = 1.52, body_width = 1.38;
++  double body_margin = 0.15;      // m around the body, turned as the robot is on the route
++  // Going further from the edge of the road pays up to this distance: a road
++  // up to twice as wide is driven in the middle.
++  double preferred_clearance = 5.0;  // m
++  double clearance_weight = 6.0;     // how much longer a detour away from an edge may be
++  double off_road_cost = 25.0;        // the same for leaving the road over a kerb
+   double goal_clearance = 0.75;      // m, a waypoint closer to a wall is refused
+   // Around the robot and the waypoints min_clearance drops to the clearance
+   // they have themselves. Around the robot unscanned ground is allowed too: the
+   // mapping run cannot see the place it started from.
+   double end_zone = 3.0;             // m
+-  double clearance_weight = 6.0;     // how much longer a detour away from a wall may be
+-  double via_cost = 2.0;             // m of detour that one via point less is worth
++
++  double min_radius = 2.0;           // m, tightest bend
++  double bend_weight = 2.5;          // m of detour per m driven at min_radius
++  bool allow_reverse = true;
++  double reverse_weight = 6.0;       // m of detour that 1 m backwards is worth
++  double switch_cost = 25.0;         // m, for changing between forwards and backwards
++
++  double max_leg = 10.0;             // m between two waypoints on a straight road
++  double chord_error = 0.20;         // m, between the bend and the legs
++  double reach = 1.0;                // m, the robot heads for the next point this far before one
++  int max_points = 100;              // what MissionCommand takes
+ };
+ 
+-// Occupancy grid with the distance of every cell to the nearest obstacle.
++// Occupancy grid with the distance of every cell to the nearest obstacle and to
++// the edge of the road.
+ class RouteMap {
+  public:
+   // cells: row by row as in nav_msgs/OccupancyGrid, -1 unknown, 0 free, 100 wall.
++  // road: same cells, 1 on the road, 0 behind a kerb. Empty: only walls are known.
+   RouteMap(int width, int height, double resolution, double origin_x, double origin_y,
+-           const std::vector<int8_t>& cells)
++           const std::vector<int8_t>& cells, const std::vector<uint8_t>& road = {})
+       : width_(width), height_(height), resolution_(resolution), origin_x_(origin_x), origin_y_(origin_y) {
+     std::vector<char> wall(cells.size()), blocked(cells.size());
+     for (size_t i = 0; i < cells.size(); ++i) {
+@@ -51,6 +71,12 @@ class RouteMap {
+         const int border = std::min({r + 1, c + 1, height_ - r, width_ - c});
+         known_[index(r, c)] = std::min(known_[index(r, c)], static_cast<float>(border*resolution_));
+       }
++    edge_ = known_;
++    if (road.size() == cells.size()) {
++      for (size_t i = 0; i < cells.size(); ++i) blocked[i] = blocked[i] || !road[i];
++      const std::vector<float> d = distances(blocked);
++      for (size_t i = 0; i < d.size(); ++i) edge_[i] = std::min(edge_[i], d[i]);
++    }
+   }
+ 
+   int width() const { return width_; }
+@@ -66,6 +92,16 @@ class RouteMap {
+   double y(int cell) const { return origin_y_ + (cell/width_ + 0.5)*resolution_; }
+   double toWall(int cell) const { return wall_[cell]; }           // m
+   double toWallOrUnknown(int cell) const { return known_[cell]; }  // m, 0: not free
++  double toEdge(int cell) const { return edge_[cell]; }            // m, 0: not on the road
++  // Between the cells, for gradients.
++  double toEdge(double x, double y) const {
++    const double c = (x - origin_x_)/resolution_ - 0.5, r = (y - origin_y_)/resolution_ - 0.5;
++    if (!(c >= 0 && r >= 0 && c < width_ - 1 && r < height_ - 1)) return 0.0;
++    const int c0 = static_cast<int>(c), r0 = static_cast<int>(r);
++    const double u = c - c0, v = r - r0;
++    return (1 - v)*((1 - u)*edge_[index(r0, c0)] + u*edge_[index(r0, c0 + 1)]) +
++           v*((1 - u)*edge_[index(r0 + 1, c0)] + u*edge_[index(r0 + 1, c0 + 1)]);
++  }
+ 
+  private:
+   int index(int r, int c) const { return r*width_ + c; }
+@@ -102,22 +138,30 @@ class RouteMap {
+ 
+   int width_, height_;
+   double resolution_, origin_x_, origin_y_;
+-  std::vector<float> wall_, known_;
++  std::vector<float> wall_, known_, edge_;
+ };
+ 
++// Of the search and of the smoothing.
++constexpr double kStep = 0.6, kCell = 0.4, kThere = 0.5;   // m
++constexpr double kTurnCost = 25.0;           // m, estimate for turning round
++constexpr int kTurns = 72, kBends = 3, kBlend = 6, kTurnSteps = 5, kMaxNodes = 15000;
++
+ struct Route {
+   bool ok = false;
+   std::string message;
+   int failed_goal = -1;             // index of the goal that cannot be reached
+   std::vector<Waypoint> waypoints;  // via points and goals in driving order
++  std::vector<Waypoint> line;       // the bend itself, every 0.6 m
++  double length = 0, reverse = 0;   // m
+ };
+ 
+ class RoutePlanner {
+  public:
+   RoutePlanner(const RouteMap& map, const RouteConfig& config) : map_(map), config_(config) {}
+ 
+-  Route plan(const Waypoint& robot, const std::vector<Waypoint>& goals) const {
+-    Route route;
++  // yaw: where the robot looks, NaN: unknown, then it may start in any direction.
++  Route plan(const Waypoint& robot, const std::vector<Waypoint>& goals,
++             double yaw = std::numeric_limits<double>::quiet_NaN()) const {
+     if (goals.empty()) return failed("there is no waypoint", -1);
+     const int start = map_.cellAt(robot.x, robot.y);
+     if (start < 0) return failed("the robot is outside the 2D map", -1);
+@@ -126,50 +170,144 @@ class RoutePlanner {
+       const std::string why = goalProblem(goals[i]);
+       if (!why.empty()) return failed("WP" + std::to_string(i + 1) + " " + why, static_cast<int>(i));
+     }
+-    double length = 0;
++    std::vector<Leg> legs;
+     for (size_t i = 0; i < goals.size(); ++i) {
+-      const Leg leg(map_, config_, i ? goals[i - 1] : robot, goals[i], i == 0);
+-      const std::vector<int> path = search(leg);
+-      if (path.empty())
++      legs.emplace_back(map_, config_, i ? goals[i - 1] : robot, goals[i], i == 0);
++      if (!costToGo(&legs.back()))
+         return failed("WP" + std::to_string(i + 1) + " cannot be reached: every way there is unscanned or less than " +
+                       number(2*config_.min_clearance) + " m wide", static_cast<int>(i));
+-      length += appendLeg(leg, path, &route.waypoints);
+     }
++    std::vector<Step> path{{robot.x, robot.y, yaw, 1, -1, 0}};
++    for (size_t i = 0; i < legs.size(); ++i) {
++      const Leg* next = i + 1 < legs.size() ? &legs[i + 1] : nullptr;
++      const size_t before = path.size();
++      if (std::hypot(path.back().x - legs[i].to.x, path.back().y - legs[i].to.y) < kThere) {
++        path.back().goal = static_cast<int>(i);   // two waypoints next to each other
++        continue;
++      }
++      // In a tight place the best way takes too long to find, any way will do
++      // there, at last one where only the centre of the robot is looked at.
++      const struct { float greed; double dislike; bool body; } tries[] = {{1.2f, 1.0, true}, {2.0f, 0.4, true}, {3.5f, 0.1, true}, {2.0f, 0.4, false}};
++      for (const auto& t : tries)
++        if (path.size() == before) search(legs[i], next, static_cast<int>(i), t.greed, t.dislike, t.body, &path);
++      if (path.size() == before) follow(legs[i], static_cast<int>(i), &path);
++      path.back().goal = static_cast<int>(i);
++    }
++    smooth(legs, &path);
++
++    Route route;
+     route.ok = true;
+-    route.message = "route of " + number(length) + " m with " +
++    for (size_t i = 1; i < path.size(); ++i) {
++      const double d = std::hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y);
++      route.length += d;
++      if (path[i].way < 0) route.reverse += d;
++    }
++    double leg = config_.max_leg, error = config_.chord_error;
++    do {   // a long route gets along with fewer points on its straight parts
++      route.waypoints = waypoints(legs, path, robot, goals, leg, error);
++      if (leg > 4*config_.max_leg) error *= 1.25;
++      leg *= 1.25;
++    } while (static_cast<int>(route.waypoints.size()) > std::max<int>(config_.max_points, goals.size()) && error < 2.0);
++    for (const Step& s : path) route.line.push_back({s.x, s.y, 0.0});
++    route.message = "route of " + number(route.length) + " m with " +
+                     std::to_string(route.waypoints.size() - goals.size()) + " via points";
++    if (route.reverse > 0.5) route.message += ", " + number(route.reverse) + " m backwards";
+     return route;
+   }
+ 
+  private:
++  // A pose on the route. way: how it is reached, 1 forwards, -1 backwards.
++  struct Step {
++    double x, y, yaw;
++    int way;
++    int goal;       // index of the (last) waypoint that lies here, else -1
++    int leg;
++  };
++
+   // One leg between two points that the robot has to visit.
+   struct Leg {
+     Leg(const RouteMap& m, const RouteConfig& c, const Waypoint& a, const Waypoint& b, bool robot)
+-        : map(m), config(c), from(a), to(b), from_robot(robot),
++        : map(&m), config(&c), from(a), to(b), from_robot(robot),
+           from_limit(std::min(c.min_clearance, m.toWall(m.cellAt(a.x, a.y)))),
+           to_limit(std::min(c.min_clearance, m.toWall(m.cellAt(b.x, b.y)))) {}
+     bool nearFrom(int cell) const { return near(cell, from); }
+     bool nearEnd(int cell) const { return near(cell, from) || near(cell, to); }
+     bool allowed(int cell) const {
+       const bool a = near(cell, from), b = near(cell, to);
+-      if (!a && !b) return map.toWallOrUnknown(cell) >= config.min_clearance;
++      if (!a && !b) return map->toWallOrUnknown(cell) >= config->min_clearance;
+       const double limit = std::min(a ? from_limit : to_limit, b ? to_limit : from_limit);
+-      return map.toWall(cell) >= limit && ((a && from_robot) || map.toWallOrUnknown(cell) > 0);
++      return map->toWall(cell) >= limit && ((a && from_robot) || map->toWallOrUnknown(cell) > 0);
++    }
++    // Driving 1 m here is worth this many m in the middle of a wide road.
++    double cost(int cell) const {
++      const double edge = map->toEdge(cell);
++      const double lack = std::max(0.0, 1.0 - edge/config->preferred_clearance);
++      const double over = std::max(0.0, 1.0 - 2*edge/config->body_width);   // a wheel is over the edge
++      return 1.0 + config->clearance_weight*lack*lack + config->off_road_cost*over;
+     }
+-    double clearance(int cell) const {
+-      return from_robot && nearFrom(cell) ? map.toWall(cell) : map.toWallOrUnknown(cell);
++    // The body itself, turned by yaw. Around the ends only the centre counts, as in allowed().
++    bool fits(double x, double y, double yaw, bool body = true) const {
++      const int cell = map->cellAt(x, y);
++      if (cell < 0 || !allowed(cell)) return false;
++      const double l = 0.5*config->body_length, w = 0.5*config->body_width;
++      if (!body || nearEnd(cell) || map->toWallOrUnknown(cell) >= std::hypot(l, w) + config->body_margin) return true;
++      // Circles around the middle of 3 x 3 parts of the body.
++      const double need = std::hypot(l, w)/3 + config->body_margin, c = std::cos(yaw), s = std::sin(yaw);
++      for (int i = -1; i <= 1; ++i)
++        for (int j = -1; j <= 1; ++j) {
++          const double u = i*2*l/3, v = j*2*w/3;
++          const int part = map->cellAt(x + c*u - s*v, y + s*u + c*v);
++          if (part < 0 || map->toWallOrUnknown(part) < need) return false;
++        }
++      return true;
++    }
++    // The straight line between two points of the route.
++    bool free(double x1, double y1, double x2, double y2) const {
++      const int n = static_cast<int>(std::hypot(x2 - x1, y2 - y1)/map->resolution()) + 1;
++      for (int i = 0; i <= n; ++i)
++        if (!allowed(map->cellAt(x1 + (x2 - x1)*i/n, y1 + (y2 - y1)*i/n))) return false;
++      return true;
+     }
+     bool near(int cell, const Waypoint& w) const {
+-      const double dx = map.x(cell) - w.x, dy = map.y(cell) - w.y;
+-      return dx*dx + dy*dy <= config.end_zone*config.end_zone;
++      const double dx = map->x(cell) - w.x, dy = map->y(cell) - w.y;
++      return dx*dx + dy*dy <= config->end_zone*config->end_zone;
++    }
++    // The next cell on the cheapest way to the goal, the cell itself at the goal.
++    int next(int cell) const {
++      const int r = cell/map->width(), c = cell%map->width();
++      int best = cell;
++      for (int i = std::max(0, r - 1); i <= std::min(map->height() - 1, r + 1); ++i)
++        for (int j = std::max(0, c - 1); j <= std::min(map->width() - 1, c + 1); ++j)
++          if (to_go[i*map->width() + j] < to_go[best]) best = i*map->width() + j;
++      return best;
++    }
++    // Direction of the first 3 m of that way, and of the last 3 m.
++    double ahead(int cell) const {
++      if (known_ahead.empty()) known_ahead.assign(to_go.size(), kFar);
++      float& yaw = known_ahead[cell];
++      if (yaw < kFar) return yaw;
++      int to = cell;
++      for (int i = 0; i < 3.0/map->resolution(); ++i) to = next(to);
++      return yaw = static_cast<float>(std::atan2(map->y(to) - map->y(cell), map->x(to) - map->x(cell)));
+     }
+-    const RouteMap& map;
+-    const RouteConfig& config;
++    double arrival(int cell) const {
++      std::vector<int> way{cell};
++      while (next(way.back()) != way.back()) way.push_back(next(way.back()));
++      const int back = way[way.size() - std::min<size_t>(way.size(), static_cast<size_t>(3.0/map->resolution()))];
++      return std::atan2(to.y - map->y(back), to.x - map->x(back));
++    }
++    const RouteMap* map;
++    const RouteConfig* config;
+     Waypoint from, to;
+     bool from_robot;
+     double from_limit, to_limit;
++    std::vector<float> to_go;   // cost from every cell to the goal, kFar: not needed or no way
++    mutable std::vector<float> known_ahead;
+   };
++  // About what turning by this angle costs in a bend.
++  static float turnCost(double angle) { return static_cast<float>(kTurnCost*0.5*(1.0 - std::cos(angle))); }
+ 
++  static double wrap(double a) { return std::remainder(a, 2*M_PI); }
+   static std::string number(double value) {
+     char text[32];
+     snprintf(text, sizeof(text), "%.1f", value);
+@@ -195,108 +333,331 @@ class RoutePlanner {
+     return "";
+   }
+ 
+-  // A*. Cells near a wall cost more, so the route keeps away from walls where
+-  // there is room and still passes narrow places. Empty: no way.
+-  std::vector<int> search(const Leg& leg) const {
++  // Dijkstra from the goal over the cells. False: the start cannot be reached.
++  bool costToGo(Leg* leg) const {
+     const int width = map_.width(), height = map_.height();
+-    const int start = map_.cellAt(leg.from.x, leg.from.y), goal = map_.cellAt(leg.to.x, leg.to.y);
+-    std::vector<float> cost(static_cast<size_t>(width)*height, 1e30f);
+-    std::vector<int> parent(cost.size(), -1);
+-    std::vector<char> closed(cost.size(), 0);
+-    const auto heuristic = [&](int cell) { return std::hypot(map_.x(cell) - map_.x(goal), map_.y(cell) - map_.y(goal)); };
+-    using Entry = std::pair<double, int>;
++    const int start = map_.cellAt(leg->from.x, leg->from.y), goal = map_.cellAt(leg->to.x, leg->to.y);
++    leg->to_go.assign(static_cast<size_t>(width)*height, kFar);
++    using Entry = std::pair<float, int>;
+     std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
+-    cost[start] = 0;
+-    open.push({heuristic(start), start});
+-    while (!open.empty()) {
++    std::vector<char> closed(leg->to_go.size(), 0);
++    leg->to_go[goal] = 0;
++    open.push({0.0f, goal});
++    float limit = kFar;   // beyond the start: room for turning round
++    while (!open.empty() && open.top().first <= limit) {
+       const int cell = open.top().second;
+       open.pop();
+       if (closed[cell]) continue;
+       closed[cell] = 1;
+-      if (cell == goal) break;
++      if (cell == start) limit = 1.2f*leg->to_go[cell] + 60.0f;
+       const int r = cell/width, c = cell%width;
++      const double here = leg->cost(cell);
+       for (int dr = -1; dr <= 1; ++dr)
+         for (int dc = -1; dc <= 1; ++dc) {
+           if ((!dr && !dc) || r + dr < 0 || c + dc < 0 || r + dr >= height || c + dc >= width) continue;
+           const int next = cell + dr*width + dc;
+-          if (closed[next] || !leg.allowed(next)) continue;
+-          const double lack = std::max(0.0, 1.0 - leg.clearance(next)/config_.preferred_clearance);
+-          const double total = cost[cell] + map_.resolution()*(dr && dc ? std::sqrt(2.0) : 1.0)*
+-                                                (1.0 + config_.clearance_weight*lack*lack);
+-          if (total >= cost[next]) continue;
+-          cost[next] = static_cast<float>(total);
+-          parent[next] = cell;
+-          open.push({total + heuristic(next), next});
++          if (closed[next] || !leg->allowed(next)) continue;
++          const float total = leg->to_go[cell] + static_cast<float>(
++              map_.resolution()*(dr && dc ? std::sqrt(2.0) : 1.0)*0.5*(here + leg->cost(next)));
++          if (total >= leg->to_go[next]) continue;
++          leg->to_go[next] = total;
++          open.push({total, next});
+         }
+     }
+-    std::vector<int> path;
+-    if (!closed[goal]) return path;
+-    for (int cell = goal; cell >= 0; cell = parent[cell]) path.push_back(cell);
+-    std::reverse(path.begin(), path.end());
+-    return path;
++    for (size_t i = 0; i < closed.size(); ++i) if (!closed[i]) leg->to_go[i] = kFar;
++    return closed[start];
+   }
+ 
+-  bool straight(const Leg& leg, double ax, double ay, double bx, double by, double clearance) const {
+-    const int steps = static_cast<int>(std::ceil(std::hypot(bx - ax, by - ay)/(0.5*map_.resolution())));
+-    for (int i = 0; i <= steps; ++i) {
+-      const double t = steps ? double(i)/steps : 0.0;
+-      const int cell = map_.cellAt(ax + t*(bx - ax), ay + t*(by - ay));
+-      if (cell < 0 || !leg.allowed(cell)) return false;
+-      if (!leg.nearEnd(cell) && leg.clearance(cell) < clearance) return false;
++  // Hybrid A*: poses of the robot, connected by arcs that it can drive, from the
++  // end of path to the end of the leg, where it should look towards the next one.
++  // Adds nothing if there is none within the limit of the search. greed > 1:
++  // faster, the route up to that factor worse. dislike: factor on the costs of
++  // not driving forwards.
++  void search(const Leg& leg, const Leg* next_leg, int index, float greed, double dislike, bool body,
++              std::vector<Step>* path) const {
++    struct Node { float x, y, yaw, g; int parent; int8_t way, bend; bool there, closed; };
++    const float leave = next_leg ? static_cast<float>(next_leg->ahead(map_.cellAt(leg.to.x, leg.to.y))) : 0.0f;
++    // Without the turns that are still to come the search would try everything
++    // else before it takes one.
++    const float last_turn = next_leg ? turnCost(wrap(leave - leg.arrival(map_.cellAt(leg.from.x, leg.from.y)))) : 0.0f;
++    const auto toGo = [&](const Node& n) {
++      if (n.there) return 0.0f;
++      const int cell = map_.cellAt(n.x, n.y);
++      if (cell < 0 || leg.to_go[cell] >= kFar) return kFar;
++      const bool near = std::hypot(n.x - leg.to.x, n.y - leg.to.y) < 3.0;
++      return greed*leg.to_go[cell] + last_turn + (near ? 0.0f : turnCost(wrap(n.yaw - leg.ahead(cell))));
++    };
++    std::vector<Node> nodes;
++    nodes.reserve(200000);
++    std::unordered_map<uint64_t, int> known;
++    known.reserve(400000);
++    using Entry = std::pair<float, int>;
++    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
++    const auto add = [&](const Node& n) {
++      const float h = toGo(n);
++      if (h >= kFar) return;
++      const double turn = n.yaw - 2*M_PI*std::floor(n.yaw/(2*M_PI));
++      const uint64_t key = (static_cast<uint64_t>(2*n.there + (n.way > 0)) << 48) |
++                           (static_cast<uint64_t>((n.x - map_.x(0))/kCell + 1000) << 28) |
++                           (static_cast<uint64_t>((n.y - map_.y(0))/kCell + 1000) << 8) |
++                           (static_cast<uint64_t>(turn/(2*M_PI)*kTurns)%kTurns);
++      const auto at = known.emplace(key, static_cast<int>(nodes.size()));
++      if (!at.second) {
++        Node& old = nodes[at.first->second];
++        if (old.closed || n.g >= old.g) return;
++        at.first->second = static_cast<int>(nodes.size());   // the old one stays in the queue and is skipped
++        old.closed = true;
++      }
++      nodes.push_back(n);
++      open.push({n.g + h, static_cast<int>(nodes.size()) - 1});
++    };
++    const Step& start = path->back();
++    const Node origin{static_cast<float>(start.x), static_cast<float>(start.y), static_cast<float>(start.yaw), 0, -1,
++                      static_cast<int8_t>(start.way), 0, false, false};
++    if (std::isfinite(start.yaw)) {
++      add(origin);
++    } else {
++      for (int k = 0; k < 24; ++k) { Node n = origin; n.yaw = static_cast<float>(2*M_PI*k/24); add(n); }
++    }
++
++    int start_run = path->size() == 1 ? kTurnSteps : 0;   // steps in the same direction before this leg
++    for (size_t i = path->size(); start_run < kTurnSteps && i-- > 1 && (*path)[i].way == start.way;) ++start_run;
++
++    int last = -1;
++    for (int count = 0; !open.empty() && count < kMaxNodes; ++count) {
++      const int id = open.top().second;
++      open.pop();
++      if (nodes[id].closed) { --count; continue; }
++      nodes[id].closed = true;
++      const Node n = nodes[id];
++      if (n.there) { last = n.parent; break; }
++      if (std::hypot(n.x - leg.to.x, n.y - leg.to.y) < kThere) {
++        Node end = n;
++        if (next_leg) end.g += turnCost(wrap(leave - n.yaw));
++        end.parent = id; end.there = true; end.closed = false;
++        add(end);
++        continue;
++      }
++      // Not back again before the robot has gone some way in this direction: it
++      // would count a shorter way as done already.
++      int run = 0, i = id;
++      for (; run < kTurnSteps && nodes[i].parent >= 0 && nodes[i].way == n.way; i = nodes[i].parent) ++run;
++      bool may_turn = run >= kTurnSteps || (nodes[i].parent < 0 && run + start_run >= kTurnSteps && nodes[i].way == n.way);
++      for (double d = 0.2; may_turn && n.parent >= 0 && d < config_.reach + 0.1; d += 0.2)   // room for the second point there
++        may_turn = leg.fits(n.x + n.way*d*std::cos(n.yaw), n.y + n.way*d*std::sin(n.yaw), n.yaw, body);
++      for (int way = 1; way >= (config_.allow_reverse ? -1 : 1); way -= 2)
++        for (int bend = -kBends; bend <= kBends; ++bend) {
++          if (way != n.way && !may_turn) continue;
++          const double b = double(bend)/kBends, k = b/config_.min_radius, change = b - double(n.bend)/kBends;
++          Node next = n;
++          double cost = config_.bend_weight*kStep*(b*b + 0.3*change*change);
++          bool ok = true;
++          for (int part = 0; part < 2 && ok; ++part) {
++            const double d = way*0.5*kStep, middle = next.yaw + 0.5*k*d;
++            next.x += static_cast<float>(d*std::cos(middle));
++            next.y += static_cast<float>(d*std::sin(middle));
++            next.yaw += static_cast<float>(k*d);
++            ok = leg.fits(next.x, next.y, next.yaw, body);
++            if (ok) cost += 0.5*kStep*leg.cost(map_.cellAt(next.x, next.y));
++          }
++          if (!ok) continue;
++          if (way < 0) cost += dislike*config_.reverse_weight*kStep;
++          if (way != n.way) cost += dislike*config_.switch_cost*(n.parent < 0 ? 0.5 : 1.0);   // less from a standstill
++          next.g += static_cast<float>(cost);
++          next.parent = id; next.way = static_cast<int8_t>(way); next.bend = static_cast<int8_t>(bend); next.closed = false;
++          add(next);
++        }
+     }
+-    return true;
++    if (last < 0) return;
++    const size_t begin = path->size();
++    for (int id = last; nodes[id].parent >= 0; id = nodes[id].parent)
++      path->push_back({nodes[id].x, nodes[id].y, nodes[id].yaw, nodes[id].way, -1, index});
++    std::reverse(path->begin() + begin, path->end());
++    if (!std::isfinite((*path)[0].yaw)) {   // any direction would do: the one that was best
++      int id = last;
++      while (nodes[id].parent >= 0) id = nodes[id].parent;
++      (*path)[0].yaw = nodes[id].yaw;
++    }
++  }
++
++  // Down the cost, ignoring the direction of the robot.
++  void follow(const Leg& leg, int index, std::vector<Step>* path) const {
++    int cell = map_.cellAt(leg.from.x, leg.from.y);
++    for (int n = 1; leg.next(cell) != cell; ++n) {
++      const double yaw = leg.ahead(cell);
++      cell = leg.next(cell);
++      if (n%3 == 0) path->push_back({map_.x(cell), map_.y(cell), yaw, 1, -1, index});
++    }
++    path->push_back({leg.to.x, leg.to.y, path->back().yaw, 1, -1, index});
+   }
+ 
+-  // Replaces the path by as few straight legs as possible: the shortest chain of
+-  // path points that see each other. Appends the points after leg.from and
+-  // returns the length of the chain.
+-  double appendLeg(const Leg& leg, const std::vector<int>& path, std::vector<Waypoint>* out) const {
+-    std::vector<size_t> at;             // candidates, about every metre
+-    const size_t stride = std::max<size_t>(1, static_cast<size_t>(1.0/map_.resolution()));
+-    for (size_t i = 0; i + 1 < path.size(); i += stride) at.push_back(i);
+-    at.push_back(path.size() - 1);      // the only one if the path is a single cell
+-    const size_t n = at.size();
+-    std::vector<Waypoint> point(n);
+-    for (size_t i = 0; i < n; ++i) point[i] = {map_.x(path[at[i]]), map_.y(path[at[i]]), 0.0};
+-    if (n > 1) point.front() = leg.from;
+-    point.back() = leg.to;
+-
+-    std::vector<double> best(n, 1e30);
+-    std::vector<size_t> previous(n, 0);
+-    best[0] = 0;
+-    for (size_t i = 0; i + 1 < n; ++i) {
+-      double room = config_.leg_clearance;  // what the path itself keeps from i to j
+-      size_t k = at[i];
+-      for (size_t j = i + 1; j < n; ++j) {
+-        for (; k <= at[j]; ++k)
+-          if (!leg.nearEnd(path[k])) room = std::min(room, leg.clearance(path[k]) - map_.resolution());
+-        const double cost = best[i] + std::hypot(point[j].x - point[i].x, point[j].y - point[i].y) + config_.via_cost;
+-        if (cost >= best[j]) continue;
+-        // Neighbours always connect, so that there is always a chain.
+-        if (j > i + 1 && !straight(leg, point[i].x, point[i].y, point[j].x, point[j].y, room)) continue;
+-        best[j] = cost;
+-        previous[j] = i;
++  // Pulls the path to the middle of the road and rounds it, without moving the
++  // robot, the waypoints and the places where the robot changes direction.
++  void smooth(const std::vector<Leg>& legs, std::vector<Step>* path) const {
++    const int n = static_cast<int>(path->size());
++    for (int i = 0; i < n; ++i) {   // through the waypoints themselves
++      if ((*path)[i].goal < 0) continue;
++      const Waypoint& w = legs[(*path)[i].goal].to;
++      const double dx = w.x - (*path)[i].x, dy = w.y - (*path)[i].y;
++      for (int j = std::max(1, i - kBlend); j <= std::min(n - 1, i + kBlend); ++j) {
++        (*path)[j].x += (1.0 - blend(j - i))*dx;
++        (*path)[j].y += (1.0 - blend(j - i))*dy;
+       }
+     }
+-    std::vector<size_t> chain;
+-    for (size_t i = n - 1; i > 0; i = previous[i]) chain.push_back(i);
+-    std::reverse(chain.begin(), chain.end());
+-    if (chain.empty()) chain.push_back(n - 1);
+-
+-    double length = 0;
+-    Waypoint last = leg.from;
+-    for (size_t i : chain) {
+-      Waypoint w = point[i];
+-      w.via = i != n - 1;
++    for (size_t a = 0; a + 1 < path->size();) {
++      size_t b = a + 1;
++      while (b + 1 < path->size() && (*path)[b + 1].way == (*path)[b].way) ++b;
++      if (b - a >= 4) smoothPart(legs, path, a, b);
++      a = b;
++    }
++  }
++
++  void smoothPart(const std::vector<Leg>& legs, std::vector<Step>* path, size_t a, size_t b) const {
++    const int n = static_cast<int>(b - a) + 1;
++    const std::vector<Step> raw(path->begin() + a, path->begin() + b + 1);
++    std::vector<Step> now = raw;
++    std::vector<char> fixed(n, 0);
++    fixed[0] = fixed[n - 1] = 1;
++    // The direction at the start is given, unless the robot can start in any.
++    if (std::isfinite(raw[0].yaw)) fixed[1] = 1;
++    for (int i = 0; i < n; ++i) if (raw[i].goal >= 0) fixed[i] = 1;
++    // Balance between bending and the cost of being off the middle, solved
++    // implicitly: (1 + stiffness) new = old + force.
++    const double h = kStep, pace = 0.5, bend = 80.0*pace/(h*h*h*h), pull = 0.6*pace/(h*h);
++    std::vector<double> band(5*n), rhs(2*n);
++    for (int round = 0; round < 150; ++round) {
++      const std::vector<Step> before = now;
++      std::fill(band.begin(), band.end(), 0.0);
++      for (int i = 0; i < n; ++i) {
++        double* m = &band[5*i];   // columns i - 2 ... i + 2
++        rhs[2*i] = now[i].x; rhs[2*i + 1] = now[i].y;
++        m[2] = 1.0;
++        if (fixed[i]) continue;
++        m[1] -= pull; m[2] += 2*pull; m[3] -= pull;
++        if (i >= 2 && i + 2 < n) {
++          m[0] += bend; m[1] -= 4*bend; m[2] += 6*bend; m[3] -= 4*bend; m[4] += bend;
++        }
++        double tx = now[i + 1].x - now[i - 1].x, ty = now[i + 1].y - now[i - 1].y;
++        const double t = std::max(1e-6, std::hypot(tx, ty)), e = 0.6;
++        const double nx = -ty/t, ny = tx/t;
++        const double left = map_.toEdge(now[i].x + e*nx, now[i].y + e*ny), right = map_.toEdge(now[i].x - e*nx, now[i].y - e*ny);
++        const double lack = std::max(0.0, 1.0 - map_.toEdge(now[i].x, now[i].y)/config_.preferred_clearance);
++        const double force = pace*2*config_.clearance_weight*lack/config_.preferred_clearance*(left - right)/(2*e);
++        rhs[2*i] += force*nx; rhs[2*i + 1] += force*ny;
++      }
++      for (int i = 0; i < n; ++i)   // elimination without pivoting, the diagonal dominates
++        for (int k = 1; k <= 2 && i + k < n; ++k) {
++          const double f = band[5*(i + k) + 2 - k]/band[5*i + 2];
++          for (int j = 0; j <= 2; ++j) if (2 - k + j <= 4) band[5*(i + k) + 2 - k + j] -= f*band[5*i + 2 + j];
++          rhs[2*(i + k)] -= f*rhs[2*i]; rhs[2*(i + k) + 1] -= f*rhs[2*i + 1];
++        }
++      for (int i = n - 1; i >= 0; --i) {
++        double x = rhs[2*i], y = rhs[2*i + 1];
++        for (int j = 1; j <= 2 && i + j < n; ++j) { x -= band[5*i + 2 + j]*now[i + j].x; y -= band[5*i + 2 + j]*now[i + j].y; }
++        now[i].x = x/band[5*i + 2]; now[i].y = y/band[5*i + 2];
++      }
++      for (int i = 1; i + 1 < n; ++i) {   // only sideways, else the points crowd together
++        const double tx = before[i + 1].x - before[i - 1].x, ty = before[i + 1].y - before[i - 1].y;
++        const double along = ((now[i].x - before[i].x)*tx + (now[i].y - before[i].y)*ty)/std::max(1e-6, tx*tx + ty*ty);
++        now[i].x -= along*tx; now[i].y -= along*ty;
++      }
++      // Around places without room, or where the bend would get too tight, the path stays as it was.
++      for (int pass = 0; ; ++pass) {
++        std::vector<double> share(n, 1.0);
++        bool good = true;
++        for (int i = 1; i + 1 < n; ++i) {
++          const Leg& leg = legs[now[i].leg];
++          if (curvature(now, i) <= std::max(1.0/config_.min_radius, curvature(before, i)) + 1e-6 &&
++              (leg.fits(now[i].x, now[i].y, direction(now, i)) || !leg.fits(before[i].x, before[i].y, direction(before, i)))) continue;
++          good = false;
++          for (int j = std::max(0, i - kBlend); j <= std::min(n - 1, i + kBlend); ++j) share[j] = std::min(share[j], blend(j - i));
++        }
++        if (good) break;
++        if (pass == 3) std::fill(share.begin(), share.end(), 0.0);
++        for (int i = 0; i < n; ++i) {
++          now[i].x = before[i].x + share[i]*(now[i].x - before[i].x);
++          now[i].y = before[i].y + share[i]*(now[i].y - before[i].y);
++        }
++        if (pass == 3) break;
++      }
++    }
++    for (int i = 1; i < n; ++i) {
++      if (!std::isfinite(now[0].yaw)) now[0].yaw = direction(now, 0);
++      now[i].yaw = direction(now, i);
++    }
++    std::copy(now.begin(), now.end(), path->begin() + a);
++  }
++
++  // 0 at a point ... 1 kBlend points away from it, without a kink.
++  static double blend(int points) {
++    const double t = std::min(1.0, std::fabs(double(points))/kBlend);
++    return t*t*(3.0 - 2.0*t);
++  }
++
++  static double curvature(const std::vector<Step>& part, int i) {
++    const Step &p = part[i - 1], &s = part[i], &q = part[i + 1];
++    const double turn = wrap(std::atan2(q.y - s.y, q.x - s.x) - std::atan2(s.y - p.y, s.x - p.x));
++    return 2*std::fabs(turn)/std::max(1e-6, std::hypot(s.x - p.x, s.y - p.y) + std::hypot(q.x - s.x, q.y - s.y));
++  }
++
++  // Where the robot looks at point i of a part that is driven forwards or backwards.
++  static double direction(const std::vector<Step>& part, int i) {
++    const Step &p = part[std::max(0, i - 1)], &q = part[std::min<int>(part.size() - 1, i + 1)];
++    return std::atan2(q.y - p.y, q.x - p.x) + (part[1].way < 0 ? M_PI : 0.0);
++  }
++
++  // As few points as keep the legs within error of the path.
++  std::vector<Waypoint> waypoints(const std::vector<Leg>& legs, const std::vector<Step>& path, const Waypoint& robot,
++                                  const std::vector<Waypoint>& goals, double max_leg, double error) const {
++    std::vector<Waypoint> out;
++    Waypoint last = robot;
++    size_t from = 0, first = 0;   // first: where the leg to the next goal begins
++    const auto emit = [&](size_t i, size_t goal_at, int goal) {
++      const Step& s = path[i];
++      Waypoint w{s.x, s.y, 0.0};
++      w.via = true;
+       // The map has no heights. Only for display.
+-      if (w.via) w.z = leg.from.z + (leg.to.z - leg.from.z)*double(at[i])/double(path.size() - 1);
+-      length += std::hypot(w.x - last.x, w.y - last.y);
+-      last = w;
+-      out->push_back(w);
++      w.z = last.z + (goals[goal].z - last.z)*double(i - first)/double(std::max<size_t>(1, goal_at - first));
++      out.push_back(w);
++      if (i + 1 == path.size() || path[i + 1].way == s.way) return;
++      // Between backwards and forwards: a second point further on, for the robot
++      // to get here before it heads for the next one.
++      double more = 0;
++      while (more < config_.reach && legs[s.leg].fits(s.x + s.way*(more + 0.2)*std::cos(s.yaw), s.y + s.way*(more + 0.2)*std::sin(s.yaw), s.yaw)) more += 0.2;
++      if (more <= 0) return;
++      w.x += s.way*more*std::cos(s.yaw); w.y += s.way*more*std::sin(s.yaw);
++      out.push_back(w);
++    };
++    for (size_t goal = 0; goal < goals.size(); ++goal) {
++      size_t end = from;
++      while (end + 1 < path.size() && path[end].goal < static_cast<int>(goal)) ++end;
++      first = from;
++      while (from < end) {
++        size_t to = from + 1;
++        for (size_t j = from + 1; j <= end; ++j) {
++          const double cx = path[j].x - path[from].x, cy = path[j].y - path[from].y, c = std::hypot(cx, cy);
++          if (c > max_leg) break;
++          double off = 0;
++          for (size_t k = from + 1; k < j; ++k)
++            off = std::max(off, c > 1e-6 ? std::fabs(cx*(path[k].y - path[from].y) - cy*(path[k].x - path[from].x))/c
++                                         : std::hypot(path[k].x - path[from].x, path[k].y - path[from].y));
++          if (off > error || (j > from + 1 && !legs[path[j].leg].free(path[from].x, path[from].y, path[j].x, path[j].y))) break;
++          to = j;
++          if (j < end && path[j + 1].way != path[j].way) break;   // where the direction changes
++        }
++        // No point right in front of the waypoint.
++        const double rest = std::hypot(path[end].x - path[to].x, path[end].y - path[to].y);
++        const bool turning = to < end && path[to + 1].way != path[to].way;
++        if (to < end && (turning || rest > 1.0) &&
++            std::hypot(path[to].x - path[from].x, path[to].y - path[from].y) > 0.3) emit(to, end, static_cast<int>(goal));
++        from = to;
++      }
++      out.push_back(goals[goal]);
++      out.back().via = false;
++      last = goals[goal];
++      from = end;
+     }
+-    out->back() = leg.to;
+-    out->back().via = false;
+-    return length;
++    return out;
+   }
+ 
+   const RouteMap& map_;
+diff --git a/src/waypoint_mission/package.xml b/src/waypoint_mission/package.xml
+index fe310ac..d394816 100644
+--- a/src/waypoint_mission/package.xml
++++ b/src/waypoint_mission/package.xml
+@@ -21,6 +21,7 @@
+   <depend>local_planner</depend>
+   <depend>nav_msgs</depend>
+   <depend>roscpp</depend>
++  <depend>sensor_msgs</depend>
+   <depend>std_msgs</depend>
+   <depend>tf2</depend>
+   <depend>visualization_msgs</depend>
+diff --git a/src/waypoint_mission/src/routePlanner.cpp b/src/waypoint_mission/src/routePlanner.cpp
+index 1472ff2..1cf77f7 100644
+--- a/src/waypoint_mission/src/routePlanner.cpp
++++ b/src/waypoint_mission/src/routePlanner.cpp
+@@ -1,14 +1,21 @@
++#include <fstream>
++#include <limits>
+ #include <memory>
+ #include <string>
+ #include <vector>
+ 
+ #include <nav_msgs/OccupancyGrid.h>
++#include <nav_msgs/Odometry.h>
+ #include <ros/ros.h>
++#include <sensor_msgs/PointCloud2.h>
++#include <sensor_msgs/point_cloud2_iterator.h>
++#include <tf2/utils.h>
+ 
+ #include <waypoint_mission/PlanRoute.h>
+ #include <waypoint_mission/route_core.h>
+ 
+-// Answers /mission/plan_route from the 2D map. A node of its own, so that a long
++// Answers /mission/plan_route from the 2D map, the edges of the road and what the
++// LiDAR sees around the robot at that moment. A node of its own, so that a long
+ // search never delays the heartbeat of the mission manager. Publishes nothing.
+ class RoutePlannerNode {
+  public:
+@@ -16,9 +23,22 @@ class RoutePlannerNode {
+     private_nh_.param<std::string>("frame_id", frame_id_, "map");
+     private_nh_.param("min_clearance", config_.min_clearance, config_.min_clearance);
+     private_nh_.param("preferred_clearance", config_.preferred_clearance, config_.preferred_clearance);
++    private_nh_.param("min_radius", config_.min_radius, config_.min_radius);
++    private_nh_.param("allow_reverse", config_.allow_reverse, config_.allow_reverse);
++    private_nh_.param("waypoint_radius", config_.reach, config_.reach);
++    private_nh_.param("max_waypoints", config_.max_points, config_.max_points);
++    private_nh_.param<std::string>("road_file", road_file_, "");
++    private_nh_.param("obstacle_height", obstacle_height_, 0.15);
++    private_nh_.param("obstacle_points", obstacle_points_, 3);
++    if (!(config_.min_radius >= 0.5)) {
++      ROS_ERROR("min_radius %.2f m is too small, 0.5 m is used.", config_.min_radius);
++      config_.min_radius = 0.5;
++    }
+     std::string topic;
+     private_nh_.param<std::string>("map_topic", topic, "/map_2D");
+     map_subscriber_ = nh_.subscribe(topic, 1, &RoutePlannerNode::mapCallback, this);
++    state_subscriber_ = nh_.subscribe("/state_estimation", 1, &RoutePlannerNode::stateCallback, this);
++    terrain_subscriber_ = nh_.subscribe("/terrain_map", 1, &RoutePlannerNode::terrainCallback, this);
+     service_ = nh_.advertiseService("/mission/plan_route", &RoutePlannerNode::planCallback, this);
+   }
+ 
+@@ -34,9 +54,82 @@ class RoutePlannerNode {
+       ROS_ERROR("2D map ignored: it is empty or its origin is rotated.");
+       return;
+     }
+-    map_.reset(new waypoint_mission::RouteMap(info.width, info.height, info.resolution, info.origin.position.x,
+-                                              info.origin.position.y, grid->data));
+-    ROS_INFO("Route planner ready: 2D map of %u x %u cells, %.2f m.", info.width, info.height, info.resolution);
++    grid_ = grid;
++    road_ = readRoad(info.width, info.height);
++    ROS_INFO("Route planner ready: 2D map of %u x %u cells, %.2f m, %s.", info.width, info.height, info.resolution,
++             road_.empty() ? "without the edges of the road" : "with the edges of the road");
++  }
++
++  // map_2D_road.pgm next to the 2D map: white is the road, everything else is
++  // behind a kerb. Without it the route is centred between the walls only.
++  std::vector<uint8_t> readRoad(int width, int height) const {
++    if (road_file_.empty()) return {};
++    std::ifstream file(road_file_, std::ios::binary);
++    std::string word;
++    std::vector<int> header;   // width, height, largest value
++    bool pgm = static_cast<bool>(file >> word) && word == "P5";
++    while (pgm && header.size() < 3 && file >> word) {
++      if (word[0] == '#') std::getline(file, word);
++      else header.push_back(std::atoi(word.c_str()));
++    }
++    std::vector<uint8_t> image(static_cast<size_t>(width)*height), road(image.size());
++    if (!pgm || header != std::vector<int>{width, height, 255} || !file.ignore(1) ||
++        !file.read(reinterpret_cast<char*>(image.data()), image.size())) {
++      ROS_WARN("%s is missing or does not belong to this 2D map: the route is centred between the walls only.",
++               road_file_.c_str());
++      return {};
++    }
++    for (int r = 0; r < height; ++r)   // the first row of the image is the top of the map
++      for (int c = 0; c < width; ++c)
++        road[static_cast<size_t>(r)*width + c] = image[static_cast<size_t>(height - 1 - r)*width + c] >= 250;
++    return road;
++  }
++
++  void stateCallback(const nav_msgs::OdometryConstPtr& state) { state_ = state; }
++  void terrainCallback(const sensor_msgs::PointCloud2ConstPtr& terrain) { terrain_ = terrain; }
++
++  // NaN: unknown, or the route does not start at the robot.
++  double yawAt(const geometry_msgs::Point& start) const {
++    const double unknown = std::numeric_limits<double>::quiet_NaN();
++    if (!state_ || std::fabs((ros::Time::now() - state_->header.stamp).toSec()) > 1.0) return unknown;
++    const auto& pose = state_->pose.pose;
++    // The pose is the one of the LiDAR, up to 1 m away from the centre of the robot.
++    if (std::hypot(pose.position.x - start.x, pose.position.y - start.y) > 1.5) return unknown;
++    return tf2::getYaw(pose.orientation);
++  }
++
++  // The 2D map with what stands there now. False: nothing new.
++  bool addObstacles(std::vector<int8_t>* cells) const {
++    if (!terrain_ || std::fabs((ros::Time::now() - terrain_->header.stamp).toSec()) > 2.0 ||
++        terrain_->header.frame_id != frame_id_) return false;
++    const auto& info = grid_->info;
++    std::vector<int> count(cells->size(), 0);
++    bool found = false;
++    try {
++      sensor_msgs::PointCloud2ConstIterator<float> x(*terrain_, "x"), y(*terrain_, "y"), height(*terrain_, "intensity");
++      for (; x != x.end(); ++x, ++y, ++height) {
++        if (!(*height > obstacle_height_)) continue;
++        const double c = std::floor((*x - info.origin.position.x)/info.resolution);
++        const double r = std::floor((*y - info.origin.position.y)/info.resolution);
++        if (!(c >= 0 && r >= 0 && c < info.width && r < info.height)) continue;
++        const size_t cell = static_cast<size_t>(r)*info.width + static_cast<size_t>(c);
++        if (++count[cell] != obstacle_points_ || (*cells)[cell] != 0) continue;
++        (*cells)[cell] = 100;
++        found = true;
++      }
++    } catch (const std::runtime_error& e) {
++      ROS_WARN_THROTTLE(60, "/terrain_map is not used for the route: %s", e.what());
++      return false;
++    }
++    return found;
++  }
++
++  waypoint_mission::Route plan(const std::vector<int8_t>& cells, const waypoint_mission::Waypoint& start,
++                               const std::vector<waypoint_mission::Waypoint>& goals, double yaw) const {
++    const auto& info = grid_->info;
++    const waypoint_mission::RouteMap map(info.width, info.height, info.resolution, info.origin.position.x,
++                                         info.origin.position.y, cells, road_);
++    return waypoint_mission::RoutePlanner(map, config_).plan(start, goals, yaw);
+   }
+ 
+   bool planCallback(waypoint_mission::PlanRoute::Request& request, waypoint_mission::PlanRoute::Response& response) {
+@@ -44,13 +137,22 @@ class RoutePlannerNode {
+     waypoint_mission::Route route;
+     if (request.header.frame_id != frame_id_) {
+       route.message = "frame_id is '" + request.header.frame_id + "', expected '" + frame_id_ + "'";
+-    } else if (!map_) {
++    } else if (!grid_) {
+       route.message = "the 2D map has not arrived yet";
+     } else {
+       std::vector<waypoint_mission::Waypoint> goals;
+       for (const auto& p : request.goals) goals.push_back({p.x, p.y, p.z});
+-      route = waypoint_mission::RoutePlanner(*map_, config_)
+-                  .plan({request.start.x, request.start.y, request.start.z}, goals);
++      const waypoint_mission::Waypoint start{request.start.x, request.start.y, request.start.z};
++      const double yaw = yawAt(request.start);
++      std::vector<int8_t> cells = grid_->data;
++      const bool seen = addObstacles(&cells);
++      if (seen) route = plan(cells, start, goals, yaw);
++      // Whatever closes the road now may be gone when the robot gets there, and
++      // localPlanner stops in front of it if not.
++      if (!route.ok) {
++        route = plan(grid_->data, start, goals, yaw);
++        if (route.ok && seen) route.message += ", something that is not in the map stands in the way";
++      }
+     }
+     response.success = route.ok;
+     response.message = route.message;
+@@ -69,8 +171,14 @@ class RoutePlannerNode {
+   ros::NodeHandle nh_, private_nh_;
+   std::string frame_id_;
+   waypoint_mission::RouteConfig config_;
+-  std::unique_ptr<waypoint_mission::RouteMap> map_;
+-  ros::Subscriber map_subscriber_;
++  std::string road_file_;
++  double obstacle_height_;
++  int obstacle_points_;
++  nav_msgs::OccupancyGridConstPtr grid_;
++  std::vector<uint8_t> road_;       // as grid_->data, empty: not known
++  nav_msgs::OdometryConstPtr state_;
++  sensor_msgs::PointCloud2ConstPtr terrain_;
++  ros::Subscriber map_subscriber_, state_subscriber_, terrain_subscriber_;
+   ros::ServiceServer service_;
+ };
+ 
+diff --git a/src/waypoint_mission/test/route_core_test.cpp b/src/waypoint_mission/test/route_core_test.cpp
+index 80ac1d8..9581bc3 100644
+--- a/src/waypoint_mission/test/route_core_test.cpp
++++ b/src/waypoint_mission/test/route_core_test.cpp
+@@ -10,6 +10,7 @@ using namespace waypoint_mission;
+ struct Field {
+   static const int kSize = 200;
+   std::vector<int8_t> cells = std::vector<int8_t>(kSize*kSize, 0);
++  std::vector<uint8_t> road;   // empty: not known
+ 
+   void paint(double x1, double y1, double x2, double y2, int8_t value) {
+     for (int r = 0; r < kSize; ++r)
+@@ -18,9 +19,18 @@ struct Field {
+         if (x > x1 && x < x2 && y > y1 && y < y2) cells[r*kSize + c] = value;
+       }
+   }
+-  Route plan(const Waypoint& robot, const std::vector<Waypoint>& goals) const {
+-    const RouteMap map(kSize, kSize, 0.2, -5, -5, cells);
+-    return RoutePlanner(map, RouteConfig()).plan(robot, goals);
++  Route plan(const Waypoint& robot, const std::vector<Waypoint>& goals, double yaw = std::nan(""),
++             const RouteConfig& config = RouteConfig()) const {
++    const RouteMap map(kSize, kSize, 0.2, -5, -5, cells, road);
++    return RoutePlanner(map, config).plan(robot, goals, yaw);
++  }
++  // Only this is road, the rest is behind a kerb.
++  void paintRoad(double x1, double y1, double x2, double y2) {
++    std::vector<int8_t> keep = cells;
++    paint(x1, y1, x2, y2, 1);
++    road.resize(cells.size(), 0);
++    for (size_t i = 0; i < cells.size(); ++i) if (cells[i] == 1) road[i] = 1;
++    cells = keep;
+   }
+   // Smallest distance between the chain of waypoints and any painted cell.
+   double clearance(Waypoint from, const Route& route) const {
+@@ -39,13 +49,144 @@ struct Field {
+   }
+ };
+ 
+-TEST(RouteCore, StraightLineNeedsNoViaPoint) {
++// Tightest bend of the route. The first and last metre belong to the robot and to the waypoint.
++double tightest(const Route& route) {
++  double most = 0;
++  for (size_t i = 3; i + 3 < route.line.size(); ++i) {
++    const Waypoint &a = route.line[i - 1], &b = route.line[i], &c = route.line[i + 1];
++    const double turn = std::remainder(std::atan2(c.y - b.y, c.x - b.x) - std::atan2(b.y - a.y, b.x - a.x), 2*M_PI);
++    most = std::max(most, std::fabs(turn)/std::hypot(b.x - a.x, b.y - a.y));
++  }
++  return 1.0/most;
++}
++
++// A robot with the rules of the mission manager and of localPlanner: the next
++// point 1 m before one or past a via point, backwards to whatever is more than
++// 90 deg off.
++struct Drive {
++  double x, y, yaw, forwards = 0, backwards = 0;
++  bool arrived = false;
++  Drive(double x0, double y0, double yaw0, const Route& route) : x(x0), y(y0), yaw(yaw0) {
++    const std::vector<Waypoint>& w = route.waypoints;
++    size_t i = 0;
++    for (int step = 0; step < 20000 && i < w.size(); ++step) {
++      const double dx = w[i].x - x, dy = w[i].y - y, d = std::hypot(dx, dy);
++      bool past = false;
++      if (w[i].via && d < 3.0) {
++        const double ax = w[i].x - (i ? w[i - 1].x : x0), ay = w[i].y - (i ? w[i - 1].y : y0), a = std::hypot(ax, ay);
++        const double bx = w[i + 1].x - w[i].x, by = w[i + 1].y - w[i].y, b = std::hypot(bx, by);
++        past = a > 1e-6 && b > 1e-6 && -dx*(ax/a + bx/b) - dy*(ay/a + by/b) > 0;
++      }
++      if (d <= 1.0 || past) { ++i; continue; }
++      double off = std::remainder(std::atan2(dy, dx) - yaw, 2*M_PI);
++      const int way = std::fabs(off) <= M_PI/2 ? 1 : -1;
++      if (way < 0) off = std::remainder(off + M_PI, 2*M_PI);
++      yaw += std::max(-0.6, std::min(0.6, 1.5*off))*0.05;
++      const double v = std::fabs(off) > 1.2 ? 0.25 : 0.7;
++      x += way*v*0.05*std::cos(yaw); y += way*v*0.05*std::sin(yaw);
++      (way > 0 ? forwards : backwards) += v*0.05;
++    }
++    arrived = i == w.size();
++  }
++};
++
++TEST(RouteCore, StraightAheadInTheOpen) {
++  Field field;
++  const Route route = field.plan({5, 15, 0}, {{25, 15, 0}, {25, 25, 0}}, 0.0);
++  ASSERT_TRUE(route.ok) << route.message;
++  std::vector<Waypoint> goals;
++  for (const Waypoint& w : route.waypoints) if (!w.via) goals.push_back(w);
++  ASSERT_EQ(2u, goals.size());
++  EXPECT_EQ((Waypoint{25, 15, 0}), goals[0]);
++  EXPECT_EQ((Waypoint{25, 25, 0}), goals[1]);
++  EXPECT_LE(route.waypoints.size(), 8u);
++  EXPECT_LT(route.length, 33.0);
++  EXPECT_EQ(0.0, route.reverse);
++}
++
++TEST(RouteCore, InTheMiddleBetweenTheEdgesOfTheRoad) {
++  Field field;                        // no walls, only kerbs: 7 m of road, middle at y = 10.5
++  field.paintRoad(-6, 7, 36, 14);
++  const Route route = field.plan({-2, 8, 0}, {{32, 13, 0}}, 0.0);
++  ASSERT_TRUE(route.ok) << route.message;
++  int seen = 0;
++  for (const Waypoint& w : route.waypoints)
++    if (w.x > 7 && w.x < 23) { EXPECT_NEAR(10.5, w.y, 0.3) << "at x " << w.x; ++seen; }
++  EXPECT_GE(seen, 2);
++  field.road.clear();                 // without the kerbs the middle is not known
++  const Route blind = field.plan({-2, 8, 0}, {{32, 13, 0}}, 0.0);
++  ASSERT_TRUE(blind.ok);
++}
++
++TEST(RouteCore, RightAngleIsDrivenAsABend) {
++  Field field;                        // 7 m of road to the right, then up
++  field.paintRoad(-6, 0, 27, 7);
++  field.paintRoad(20, 0, 27, 36);
++  const Route route = field.plan({0, 3.5, 0}, {{23.5, 30, 0}}, 0.0);
++  ASSERT_TRUE(route.ok) << route.message;
++  EXPECT_EQ(0.0, route.reverse);
++  EXPECT_GE(tightest(route), 2.5);
++  for (const Waypoint& w : route.line) {
++    EXPECT_TRUE(field.road[static_cast<int>((w.y + 5)/0.2)*Field::kSize + static_cast<int>((w.x + 5)/0.2)]) << w.x << " " << w.y;
++    if (w.x < 14) { EXPECT_NEAR(3.5, w.y, 0.3) << w.x; }
++    if (w.y > 13 && w.y < 27) { EXPECT_NEAR(23.5, w.x, 0.3) << w.y; }
++  }
++  const Drive drive(0, 3.5, 0, route);
++  EXPECT_TRUE(drive.arrived);
++  EXPECT_EQ(0.0, drive.backwards);
++}
++
++TEST(RouteCore, TurnsRoundInAnArcWhereThereIsRoom) {
++  Field field;                        // waypoint behind the robot, 8 m between two walls
++  field.paint(-6, 6, 36, 7, 100);
++  field.paint(-6, 15, 36, 16, 100);
++  for (double yaw : {0.0, 0.3, -0.3}) {
++    const Route route = field.plan({15, 11, 0}, {{0, 11, 0}}, yaw);
++    ASSERT_TRUE(route.ok) << route.message;
++    EXPECT_EQ(0.0, route.reverse);
++    EXPECT_GE(tightest(route), 1.8);
++    EXPECT_GE(field.clearance({15, 11, 0}, route), 0.8);
++    const Drive drive(15, 11, yaw, route);
++    EXPECT_TRUE(drive.arrived);
++    EXPECT_EQ(0.0, drive.backwards);
++  }
++}
++
++TEST(RouteCore, BacksUpOnlyWhereItIsTooNarrowForAnArc) {
++  Field field;                        // 4.6 m between two walls
++  field.paint(-6, 6, 36, 7, 100);
++  field.paint(-6, 11.6, 36, 13, 100);
++  const Route route = field.plan({15, 9.3, 0}, {{-3, 9.3, 0}}, 0.0);
++  ASSERT_TRUE(route.ok) << route.message;
++  EXPECT_GE(field.clearance({15, 9.3, 0}, route), 0.75);
++  const Drive drive(15, 9.3, 0, route);
++  EXPECT_TRUE(drive.arrived);
++  EXPECT_NEAR(route.reverse, drive.backwards, 3.0);
++  RouteConfig config;
++  config.allow_reverse = false;
++  EXPECT_EQ(0.0, field.plan({15, 9.3, 0}, {{-3, 9.3, 0}}, 0.0, config).reverse);
++}
++
++TEST(RouteCore, WithoutADirectionItStartsTowardsTheWaypoint) {
+   Field field;
+-  const Route route = field.plan({0, 0, 0}, {{20, 10, 0}, {20, 25, 0}});
++  const Route route = field.plan({25, 15, 0}, {{5, 15, 0}});
+   ASSERT_TRUE(route.ok) << route.message;
+-  ASSERT_EQ(2u, route.waypoints.size());
+-  EXPECT_EQ((Waypoint{20, 10, 0}), route.waypoints[0]);
+-  EXPECT_EQ((Waypoint{20, 25, 0}), route.waypoints[1]);
++  EXPECT_LT(route.length, 21.5);
++  EXPECT_EQ(0.0, route.reverse);
++}
++
++TEST(RouteCore, KeepsToTheNumberOfPointsAMissionTakes) {
++  Field field;
++  for (int i = 0; i < 5; ++i) field.paint(2 + 6*i, i%2 ? 0 : -6, 3 + 6*i, i%2 ? 36 : 30, 100);   // up and down
++  const std::vector<Waypoint> goals{{33, 0, 0}, {-2, 0, 0}};
++  const Route all = field.plan({-2, 0, 0}, goals, 1.57);
++  ASSERT_TRUE(all.ok) << all.message;
++  RouteConfig config;
++  config.max_points = 30;
++  const Route few = field.plan({-2, 0, 0}, goals, 1.57, config);
++  ASSERT_TRUE(few.ok) << few.message;
++  EXPECT_GT(all.waypoints.size(), 30u);
++  EXPECT_LE(few.waypoints.size(), 30u);
+ }
+ 
+ TEST(RouteCore, ViaPointsLeadAroundAWall) {
+@@ -55,7 +196,7 @@ TEST(RouteCore, ViaPointsLeadAroundAWall) {
+   const Route route = field.plan(robot, {{18, 0, 2}});
+   ASSERT_TRUE(route.ok) << route.message;
+   ASSERT_GE(route.waypoints.size(), 2u);
+-  EXPECT_LE(route.waypoints.size(), 4u);
++  EXPECT_LE(route.waypoints.size(), 12u);
+   for (size_t i = 0; i < route.waypoints.size(); ++i) {
+     EXPECT_EQ(i + 1 < route.waypoints.size(), route.waypoints[i].via);
+     if (i) { EXPECT_GE(route.waypoints[i].z, route.waypoints[i - 1].z); }
+@@ -85,7 +226,11 @@ TEST(RouteCore, PassesNarrowPlacesButNotNarrowerThanTheRobot) {
+   Route route = field.plan({0, 0, 0}, {{18, 0, 0}});
+   ASSERT_TRUE(route.ok) << route.message;
+   EXPECT_GE(field.clearance({0, 0, 0}, route), 0.95);
+-  field.paint(8, 11.6, 9, 13, 100);   // 1.6 m gap
++  field.paint(8, 11.8, 9, 13, 100);   // 1.8 m gap, as the door of the garage
++  route = field.plan({0, 0, 0}, {{18, 0, 0}});
++  ASSERT_TRUE(route.ok) << route.message;
++  EXPECT_GE(field.clearance({0, 0, 0}, route), 0.8);
++  field.paint(8, 11.2, 9, 13, 100);   // 1.2 m gap
+   route = field.plan({0, 0, 0}, {{18, 0, 0}});
+   EXPECT_FALSE(route.ok);
+   EXPECT_EQ(0, route.failed_goal);

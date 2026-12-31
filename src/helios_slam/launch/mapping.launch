@@ -1,0 +1,56 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    LiDAR-only mapping with motion compensation and loop closure (Helios 32).
+    Replaces aloam_lidar_only_mapping.launch. No GPS, RTK, IMU or wheel odometry.
+    Ctrl+C saves the 3D map (pointcloud.ply) and the 2D map (map_2D.pgm + map_2D.yaml)
+    to <save_dir>/helios_<date>_<time>/ and points <save_dir>/latest to it, which is the map
+    that map_localization_observe.launch drives with.
+    Save while driving:  rosservice call /helios_slam/save_map
+  -->
+  <arg name="run_lidar" default="true"/>
+  <arg name="rviz" default="true"/>
+  <arg name="raw_cloud_topic" default="/rslidar_points"/>
+  <arg name="save_dir" default="$(find velicle_outdoor)/maps"/>
+  <arg name="loop_closure" default="true"/>
+  <arg name="threads" default="4"/>
+  <!-- Factory angle errors of this LiDAR; without them a road slowly bends upwards. -->
+  <arg name="lidar_config" default="$(find helios_slam)/config/helios32.yaml"/>
+  <!-- 0 deg = front (+X), +90 deg = left (+Y). Keeps the operator walking behind out of the map;
+       that sector is still used to follow the motion. -->
+  <arg name="horizontal_angle_min_deg" default="-160.0"/>
+  <arg name="horizontal_angle_max_deg" default="160.0"/>
+  <!-- 2D map: cell size, and the height range above the ground that counts as an obstacle [m]. -->
+  <arg name="map_2d_resolution" default="0.2"/>
+  <arg name="map_2d_min_height" default="0.25"/>
+  <arg name="map_2d_max_height" default="1.8"/>
+  <!-- Also record the raw LiDAR (about 0.4 GB per minute) so the map can be rebuilt later. -->
+  <arg name="record_raw" default="false"/>
+  <arg name="record_dir" default="$(env HOME)"/>
+
+  <include if="$(arg run_lidar)" file="$(find rslidar_sdk)/launch/start.launch">
+    <arg name="rviz" value="false"/>
+  </include>
+
+  <node pkg="helios_slam" type="helios_slam_node" name="helios_slam" output="screen" required="true">
+    <rosparam command="load" file="$(arg lidar_config)"/>
+    <remap from="points" to="$(arg raw_cloud_topic)"/>
+    <param name="save_dir" value="$(arg save_dir)"/>
+    <param name="loop_closure" value="$(arg loop_closure)"/>
+    <param name="threads" value="$(arg threads)"/>
+    <param name="horizontal_angle_min_deg" value="$(arg horizontal_angle_min_deg)"/>
+    <param name="horizontal_angle_max_deg" value="$(arg horizontal_angle_max_deg)"/>
+    <param name="map_2d_resolution" value="$(arg map_2d_resolution)"/>
+    <param name="map_2d_min_height" value="$(arg map_2d_min_height)"/>
+    <param name="map_2d_max_height" value="$(arg map_2d_max_height)"/>
+  </node>
+
+  <node pkg="tf2_ros" type="static_transform_publisher" name="helios_slam_lidar_tf"
+        args="0 0 0 0 0 0 aft_mapped rslidar"/>
+
+  <node if="$(arg record_raw)" pkg="rosbag" type="record" name="helios_slam_record"
+        args="--lz4 -o $(arg record_dir)/helios_raw $(arg raw_cloud_topic) /imu/data"/>
+
+  <node if="$(arg rviz)" launch-prefix="nice" pkg="rviz" type="rviz" name="rviz_helios_slam"
+        args="-d $(find helios_slam)/rviz/mapping.rviz"/>
+</launch>

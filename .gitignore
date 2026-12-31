@@ -28,3 +28,5 @@ src/vehicle_simulator/log/*
 
 # Locally generated 3D campus map (large binary; keep outside Git).
 src/velicle_outdoor/maps/pointcloud.ply
+src/velicle_outdoor/maps/helios_*/
+src/velicle_outdoor/maps/latest
